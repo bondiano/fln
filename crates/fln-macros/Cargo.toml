@@ -1,0 +1,25 @@
+[package]
+name = "fln-macros"
+description = "Compile-time FLN literal proc-macros for fln"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+fln-ast.workspace = true
+fln-literals.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true
