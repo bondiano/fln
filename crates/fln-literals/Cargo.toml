@@ -1,0 +1,15 @@
+[package]
+name = "fln-literals"
+description = "Zero-dependency Flick-compatible literal scanner, decoder, and lexical helpers for FLN"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
