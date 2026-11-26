@@ -1,0 +1,1376 @@
+//! Layout-aware recursive-descent FLN lexer and parser.
+//!
+//! Accepts a strict data subset of Flick's expression grammar: unit `()`,
+//! booleans, Flick numbers and `BigInt`s, single-line/raw/multi-line strings
+//! without interpolation, lists `[...]`, 1-tuples `(a,)` and multi-element
+//! tuples `(a, b)`, layout-aligned or semicolon-separated records
+//! `{ f = v; ... }`, and qualified constructor applications `Mod.Con arg1 arg2`.
+
+use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
+use std::mem;
+
+use fln_literals::{
+    InterpolationMode, NumSuffix, NumberKind, StringScanOutcome, bigint_digits, bigint_to_decimal,
+    decode_string, float32_value, is_con_start, is_ident_continue, is_ident_start,
+    is_record_label_keyword, is_reserved_keyword, number_value, raw_string_hashes,
+    scan_block_comment_recover, scan_line_comment, scan_number_recover, scan_raw_string_recover,
+    scan_string_recover, unsigned_integer_value,
+};
+
+use crate::bigint::BigInt;
+use crate::float::Float;
+use crate::span::{Span, Spanned};
+use crate::spanned::{SpannedConstructor, SpannedField, SpannedValue, SpannedValueKind};
+use crate::value::Value;
+
+const MAX_DEPTH: u32 = 200;
+
+/// Error returned when parsing an FLN document fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct ParseError {
+    source_name: String,
+    span: Span,
+    line: usize,
+    column: usize,
+    message: String,
+    expected: Vec<String>,
+}
+
+impl ParseError {
+    /// Returns the source name supplied to [`parse_text`] or [`Parser::new`].
+    pub fn source_name(&self) -> &str {
+        &self.source_name
+    }
+
+    /// Returns the 0-based start byte offset where parsing failed.
+    pub const fn offset(&self) -> usize {
+        self.span.start
+    }
+
+    /// Returns the half-open UTF-8 byte [`Span`] of the offending token or region.
+    pub const fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Returns the 1-based line number where parsing failed.
+    pub const fn line(&self) -> usize {
+        self.line
+    }
+
+    /// Returns the 1-based column number (in Unicode scalar values) where parsing failed.
+    pub const fn column(&self) -> usize {
+        self.column
+    }
+
+    /// Returns the primary error description.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Returns the list of expected tokens or constructs, if any.
+    pub fn expected(&self) -> &[String] {
+        &self.expected
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}: {}",
+            self.source_name, self.line, self.column, self.message
+        )?;
+        if !self.expected.is_empty() {
+            write!(f, "; expected {}", self.expected.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for ParseError {}
+
+/// Output of error-recovering parsing via [`parse_spanned_recover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseOutput {
+    /// Parsed (possibly partial) spanned AST, if a top-level value could be constructed.
+    pub value: Option<SpannedValue>,
+    /// All lexical and syntax errors collected during parsing.
+    pub errors: Vec<ParseError>,
+}
+
+/// Parses a single-expression FLN document into a [`Value`].
+///
+/// `source_name` identifies the input in error messages (for example
+/// `"config.fln"` or `"<stdin>"`).
+///
+/// # Examples
+///
+/// ```
+/// use fln_ast::{Value, parse_text, render_text};
+///
+/// let ast = parse_text("config.fln", r#"Config { host = "localhost"; port = 8080 }"#)?;
+/// assert_eq!(render_text(&ast), r#"Config { host = "localhost"; port = 8080 }"#);
+/// # Ok::<(), fln_ast::ParseError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns a [`ParseError`] with source name, byte span, and 1-based line
+/// and column if `source` contains invalid FLN syntax, tabs outside strings
+/// or comments, reserved Flick keywords used as record fields, duplicate
+/// record fields, out-of-range integers, or trailing tokens.
+pub fn parse_text(source_name: &str, source: &str) -> Result<Value, ParseError> {
+    let mut parser = Parser::new(source_name, source);
+    parser.parse_doc()
+}
+
+/// Parses a single-expression FLN document into a [`SpannedValue`], preserving
+/// byte spans, numeric suffixes, and source record field order.
+///
+/// # Errors
+///
+/// Returns the first [`ParseError`] encountered.
+pub fn parse_spanned(source_name: &str, source: &str) -> Result<SpannedValue, ParseError> {
+    let mut parser = Parser::new(source_name, source);
+    parser.parse_doc_spanned()
+}
+
+/// Parses a single-expression FLN document with error recovery, collecting
+/// multiple lexical and syntax errors and returning a partial [`SpannedValue`]
+/// whenever possible.
+pub fn parse_spanned_recover(source_name: &str, source: &str) -> ParseOutput {
+    let mut parser = Parser::new(source_name, source);
+    parser.parse_doc_spanned_recover()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokKind {
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Eq,
+    Dot,
+    Minus,
+    True,
+    False,
+    Ident,
+    Con,
+    RecordLabelKw,
+    Keyword,
+    Number(NumberKind),
+    String,
+    Unknown,
+    Eof,
+}
+
+impl TokKind {
+    const fn is_closer(self) -> bool {
+        matches!(self, Self::RParen | Self::RBracket | Self::RBrace)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tok {
+    kind: TokKind,
+    start: usize,
+    end: usize,
+    col: u32,
+    line_start: bool,
+    line_indent: u32,
+}
+
+impl Tok {
+    const fn span(self) -> Span {
+        Span::new(self.start, self.end)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sep {
+    Next,
+    End,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Ctx {
+    Aligned { col: u32 },
+    Inline { threshold: u32 },
+    Bracket,
+}
+
+struct ParsedConPath {
+    path: Vec<Spanned<String>>,
+    name: Spanned<String>,
+    span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryMode {
+    FailFast,
+    Recover,
+}
+
+/// Stateful FLN parser exposing both full-document and single-value entry points.
+#[derive(Debug, Clone)]
+pub struct Parser<'src> {
+    source_name: String,
+    input: &'src str,
+    toks: Option<Vec<Tok>>,
+    pos: usize,
+    ctx: Vec<Ctx>,
+    sep_taken: Option<usize>,
+    depth: u32,
+    recovery: RecoveryMode,
+    errors: Vec<ParseError>,
+}
+
+impl<'src> Parser<'src> {
+    /// Creates a new parser positioned at the beginning of `input`.
+    pub fn new(source_name: impl Into<String>, input: &'src str) -> Self {
+        Self {
+            source_name: source_name.into(),
+            input,
+            toks: None,
+            pos: 0,
+            ctx: Vec::new(),
+            sep_taken: None,
+            depth: 0,
+            recovery: RecoveryMode::FailFast,
+            errors: Vec::new(),
+        }
+    }
+
+    /// Returns the current byte offset within the input.
+    pub fn position(&self) -> usize {
+        self.toks
+            .as_ref()
+            .and_then(|toks| toks.get(self.pos))
+            .map_or(0, |tok| tok.start)
+    }
+
+    /// Returns the unparsed suffix of the input.
+    pub fn remaining(&self) -> &'src str {
+        let pos = self.position().min(self.input.len());
+        &self.input[pos..]
+    }
+
+    /// Parses a single top-level [`Value`] and rejects any trailing tokens.
+    pub fn parse_doc(&mut self) -> Result<Value, ParseError> {
+        self.parse_doc_spanned().map(SpannedValue::into_value)
+    }
+
+    /// Parses a single top-level [`SpannedValue`] and rejects any trailing tokens.
+    pub fn parse_doc_spanned(&mut self) -> Result<SpannedValue, ParseError> {
+        self.recovery = RecoveryMode::FailFast;
+        self.ensure_lexed()?;
+        let root_col = self.raw().col;
+        self.ctx.push(Ctx::Aligned { col: root_col });
+        self.sep_taken = Some(self.pos);
+        let value = self.parse_value_spanned();
+        self.ctx.pop();
+        let value = value?;
+        if self.raw().kind != TokKind::Eof {
+            let tok = self.raw();
+            return Err(self.error_at_span(
+                tok.span(),
+                format!("unexpected token {:?}", self.tok_text(tok)),
+                vec!["end of input".to_owned()],
+            ));
+        }
+        Ok(value)
+    }
+
+    /// Parses a single top-level [`SpannedValue`] with error recovery,
+    /// returning a partial AST together with every lexical and syntax error.
+    pub fn parse_doc_spanned_recover(&mut self) -> ParseOutput {
+        self.recovery = RecoveryMode::Recover;
+        self.errors.clear();
+        let (toks, lex_errors) = tokenize_recover(&self.source_name, self.input);
+        self.toks = Some(toks);
+        self.pos = 0;
+        self.errors.extend(lex_errors);
+
+        let root_col = self.raw().col;
+        self.ctx.push(Ctx::Aligned { col: root_col });
+        self.sep_taken = Some(self.pos);
+        let value = match self.parse_value_spanned() {
+            Ok(v) => Some(v),
+            Err(err) => {
+                self.errors.push(err);
+                None
+            }
+        };
+        self.ctx.pop();
+
+        if value.is_some() && self.raw().kind != TokKind::Eof {
+            let tok = self.raw();
+            self.errors.push(self.error_at_span(
+                tok.span(),
+                format!("unexpected token {:?}", self.tok_text(tok)),
+                vec!["end of input".to_owned()],
+            ));
+        }
+
+        ParseOutput {
+            value,
+            errors: mem::take(&mut self.errors),
+        }
+    }
+
+    /// Parses a single FLN [`Value`] from the current token position.
+    pub fn parse_value(&mut self) -> Result<Value, ParseError> {
+        self.parse_value_spanned().map(SpannedValue::into_value)
+    }
+
+    /// Parses a single FLN [`SpannedValue`] from the current token position.
+    pub fn parse_value_spanned(&mut self) -> Result<SpannedValue, ParseError> {
+        self.ensure_lexed()?;
+        self.enter()?;
+        let res = self.parse_value_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_value_inner(&mut self) -> Result<SpannedValue, ParseError> {
+        if self.sep().is_some() {
+            let tok = self.raw();
+            return Err(self.error_at_span(
+                tok.span(),
+                "unexpected end of expression",
+                vec!["FLN value".to_owned()],
+            ));
+        }
+        if self.raw().kind == TokKind::Minus {
+            return self.parse_negative_number();
+        }
+        self.parse_app()
+    }
+
+    fn parse_negative_number(&mut self) -> Result<SpannedValue, ParseError> {
+        let minus = self.raw();
+        self.pos += 1;
+        if self.sep().is_some() {
+            return Err(self.error_at_span(
+                self.raw().span(),
+                "expected numeric literal after `-`",
+                vec!["number".to_owned()],
+            ));
+        }
+        let tok = self.raw();
+        match tok.kind {
+            TokKind::Number(kind) => {
+                self.pos += 1;
+                let span = Span::new(minus.start, tok.end);
+                self.decode_number(tok, kind, true, span)
+            }
+            _ => Err(self.error_at_span(
+                tok.span(),
+                format!(
+                    "expected numeric literal after `-`, found {:?}",
+                    self.tok_text(tok)
+                ),
+                vec!["number".to_owned()],
+            )),
+        }
+    }
+
+    fn parse_app(&mut self) -> Result<SpannedValue, ParseError> {
+        if self.raw().kind == TokKind::Con {
+            let head = self.parse_con_path()?;
+            let mut end = head.span.end;
+            let mut args = Vec::new();
+            while self.sep().is_none() && self.at_arg_start() {
+                let arg = self.parse_atom()?;
+                end = arg.span.end;
+                args.push(arg);
+            }
+            return Ok(SpannedValue::new(
+                SpannedValueKind::Constructor(SpannedConstructor {
+                    path: head.path,
+                    name: head.name,
+                    args,
+                }),
+                Span::new(head.span.start, end),
+            ));
+        }
+        self.parse_atom()
+    }
+
+    fn parse_con_path(&mut self) -> Result<ParsedConPath, ParseError> {
+        let first = self.raw();
+        self.pos += 1;
+        let mut end = first.end;
+        let mut segments = vec![Spanned::new(self.tok_text(first).to_owned(), first.span())];
+        while self.raw().kind == TokKind::Dot && self.adjacent() {
+            let dot = self.raw();
+            let next = self.peek(1);
+            if next.start != dot.end {
+                return Err(self.error_at_span(
+                    dot.span(),
+                    "unexpected `.` after constructor",
+                    vec!["constructor segment without spaces".to_owned()],
+                ));
+            }
+            if next.kind != TokKind::Con {
+                return Err(self.error_at_span(
+                    next.span(),
+                    format!(
+                        "expected uppercase constructor name after `.`, found {:?}",
+                        self.tok_text(next)
+                    ),
+                    vec!["constructor name".to_owned()],
+                ));
+            }
+            self.pos += 2;
+            end = next.end;
+            segments.push(Spanned::new(self.tok_text(next).to_owned(), next.span()));
+        }
+        let name = segments
+            .pop()
+            .expect("constructor path has at least one segment");
+        Ok(ParsedConPath {
+            path: segments,
+            name,
+            span: Span::new(first.start, end),
+        })
+    }
+
+    fn parse_atom(&mut self) -> Result<SpannedValue, ParseError> {
+        self.enter()?;
+        let res = self.parse_atom_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_atom_inner(&mut self) -> Result<SpannedValue, ParseError> {
+        let tok = self.raw();
+        match tok.kind {
+            TokKind::True => {
+                self.pos += 1;
+                Ok(SpannedValue::new(SpannedValueKind::Bool(true), tok.span()))
+            }
+            TokKind::False => {
+                self.pos += 1;
+                Ok(SpannedValue::new(SpannedValueKind::Bool(false), tok.span()))
+            }
+            TokKind::Number(kind) => {
+                self.pos += 1;
+                self.decode_number(tok, kind, false, tok.span())
+            }
+            TokKind::String => {
+                self.pos += 1;
+                Ok(SpannedValue::new(
+                    SpannedValueKind::String(decode_string(self.tok_text(tok))),
+                    tok.span(),
+                ))
+            }
+            TokKind::Con => {
+                let head = self.parse_con_path()?;
+                Ok(SpannedValue::new(
+                    SpannedValueKind::Constructor(SpannedConstructor {
+                        path: head.path,
+                        name: head.name,
+                        args: Vec::new(),
+                    }),
+                    head.span,
+                ))
+            }
+            TokKind::LParen => self.parse_paren(),
+            TokKind::LBracket => self.parse_list(),
+            TokKind::LBrace => self.parse_record(),
+            TokKind::Eof => Err(self.error_at_span(
+                tok.span(),
+                "unexpected end of input",
+                vec!["FLN value".to_owned()],
+            )),
+            _ => Err(self.error_at_span(
+                tok.span(),
+                format!("unexpected token {:?}", self.tok_text(tok)),
+                vec!["FLN value".to_owned()],
+            )),
+        }
+    }
+
+    fn parse_paren(&mut self) -> Result<SpannedValue, ParseError> {
+        let opener = self.raw();
+        self.pos += 1;
+        if self.raw().kind == TokKind::RParen {
+            let close = self.raw();
+            self.pos += 1;
+            return Ok(SpannedValue::new(
+                SpannedValueKind::Unit,
+                Span::new(opener.start, close.end),
+            ));
+        }
+        self.ctx.push(Ctx::Bracket);
+        let result = self.parse_paren_contents(opener);
+        self.ctx.pop();
+        result
+    }
+
+    fn parse_paren_contents(&mut self, opener: Tok) -> Result<SpannedValue, ParseError> {
+        let first = self.parse_value_spanned()?;
+        if self.raw().kind == TokKind::Comma {
+            self.pos += 1;
+            let mut items = vec![first];
+            if self.raw().kind != TokKind::RParen {
+                loop {
+                    match self.parse_value_spanned() {
+                        Ok(item) => items.push(item),
+                        Err(err) if self.recovery == RecoveryMode::Recover => {
+                            self.errors.push(err);
+                            self.skip_to_delim(TokKind::Comma, TokKind::RParen);
+                            if self.raw().kind == TokKind::RParen || self.raw().kind == TokKind::Eof
+                            {
+                                break;
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    if self.raw().kind == TokKind::Comma {
+                        self.pos += 1;
+                        if self.raw().kind == TokKind::RParen {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let end = self.expect_closer(TokKind::RParen, ")")?;
+            Ok(SpannedValue::new(
+                SpannedValueKind::Tuple(items),
+                Span::new(opener.start, end),
+            ))
+        } else {
+            let end = self.expect_closer(TokKind::RParen, ")")?;
+            Ok(SpannedValue::new(first.kind, Span::new(opener.start, end)))
+        }
+    }
+
+    fn parse_list(&mut self) -> Result<SpannedValue, ParseError> {
+        let opener = self.raw();
+        self.pos += 1;
+        self.ctx.push(Ctx::Bracket);
+        let result = self.parse_list_contents(opener);
+        self.ctx.pop();
+        result
+    }
+
+    fn parse_list_contents(&mut self, opener: Tok) -> Result<SpannedValue, ParseError> {
+        let mut items = Vec::new();
+        while self.raw().kind != TokKind::RBracket {
+            if self.raw().kind == TokKind::Eof {
+                let err = self.error_at_span(
+                    self.raw().span(),
+                    "unexpected end of input in list",
+                    vec!["]".to_owned()],
+                );
+                if self.recovery == RecoveryMode::Recover {
+                    self.errors.push(err);
+                    return Ok(SpannedValue::new(
+                        SpannedValueKind::List(items),
+                        Span::new(opener.start, self.raw().end),
+                    ));
+                }
+                return Err(err);
+            }
+            match self.parse_value_spanned() {
+                Ok(item) => items.push(item),
+                Err(err) if self.recovery == RecoveryMode::Recover => {
+                    self.errors.push(err);
+                    self.skip_to_delim(TokKind::Comma, TokKind::RBracket);
+                    if self.raw().kind == TokKind::RBracket || self.raw().kind == TokKind::Eof {
+                        break;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+            if self.raw().kind == TokKind::Comma {
+                self.pos += 1;
+            } else if self.recovery == RecoveryMode::Recover && self.raw().kind != TokKind::RBracket
+            {
+                let tok = self.raw();
+                self.errors.push(self.error_at_span(
+                    tok.span(),
+                    format!("expected `,` or `]`, found {:?}", self.tok_text(tok)),
+                    vec![",".to_owned(), "]".to_owned()],
+                ));
+                self.skip_to_delim(TokKind::Comma, TokKind::RBracket);
+                if self.raw().kind == TokKind::Comma {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let end = self.expect_closer(TokKind::RBracket, "]")?;
+        Ok(SpannedValue::new(
+            SpannedValueKind::List(items),
+            Span::new(opener.start, end),
+        ))
+    }
+
+    fn parse_record(&mut self) -> Result<SpannedValue, ParseError> {
+        let opener = self.raw();
+        self.pos += 1;
+        if self.raw().kind == TokKind::RBrace {
+            let close = self.raw();
+            self.pos += 1;
+            return Ok(SpannedValue::new(
+                SpannedValueKind::Record(Vec::new()),
+                Span::new(opener.start, close.end),
+            ));
+        }
+        let col = self.raw().col;
+        self.ctx.push(Ctx::Aligned { col });
+        let result = self.parse_record_contents();
+        self.ctx.pop();
+        let fields = result?;
+        let end = self.expect_closer(TokKind::RBrace, "}")?;
+        Ok(SpannedValue::new(
+            SpannedValueKind::Record(fields),
+            Span::new(opener.start, end),
+        ))
+    }
+
+    fn parse_record_contents(&mut self) -> Result<Vec<SpannedField>, ParseError> {
+        let mut fields = Vec::new();
+        let mut seen = HashSet::new();
+        let mut first = true;
+        loop {
+            if self.raw().kind == TokKind::RBrace {
+                break;
+            }
+            if first {
+                self.sep_taken = Some(self.pos);
+            } else if self.raw().kind == TokKind::Semi {
+                self.pos += 1;
+                if self.raw().kind == TokKind::RBrace || self.sep() == Some(Sep::End) {
+                    break;
+                }
+                self.sep_taken = Some(self.pos);
+            } else {
+                match self.sep() {
+                    Some(Sep::Next) => {
+                        self.sep_taken = Some(self.pos);
+                    }
+                    Some(Sep::End) => break,
+                    None => {
+                        let tok = self.raw();
+                        let err = self.error_at_span(
+                            tok.span(),
+                            format!(
+                                "expected `;` or new line between record fields, found {:?}",
+                                self.tok_text(tok)
+                            ),
+                            vec![";".to_owned(), "}".to_owned()],
+                        );
+                        if self.recovery == RecoveryMode::Recover {
+                            self.errors.push(err);
+                            self.skip_record_entry();
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            first = false;
+            if self.raw().kind == TokKind::RBrace || self.raw().kind == TokKind::Eof {
+                break;
+            }
+            match self.parse_record_field() {
+                Ok(field) => {
+                    if seen.insert(field.name.get_ref().clone()) {
+                        fields.push(field);
+                    } else {
+                        let err = self.error_at_span(
+                            field.name.span(),
+                            format!("duplicate record field `{}`", field.name.get_ref()),
+                            vec!["unique field name".to_owned()],
+                        );
+                        if self.recovery == RecoveryMode::Recover {
+                            self.errors.push(err);
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) if self.recovery == RecoveryMode::Recover => {
+                    self.errors.push(err);
+                    self.skip_record_entry();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(fields)
+    }
+
+    fn parse_record_field(&mut self) -> Result<SpannedField, ParseError> {
+        let name_tok = self.raw();
+        let name = match name_tok.kind {
+            TokKind::Ident | TokKind::Con | TokKind::RecordLabelKw => {
+                self.pos += 1;
+                Spanned::new(self.tok_text(name_tok).to_owned(), name_tok.span())
+            }
+            TokKind::Keyword => {
+                return Err(self.error_at_span(
+                    name_tok.span(),
+                    format!(
+                        "reserved Flick keyword `{}` cannot be used as a record field name",
+                        self.tok_text(name_tok)
+                    ),
+                    vec!["record field name".to_owned()],
+                ));
+            }
+            _ => {
+                return Err(self.error_at_span(
+                    name_tok.span(),
+                    format!(
+                        "expected record field name, found {:?}",
+                        self.tok_text(name_tok)
+                    ),
+                    vec!["record field name".to_owned()],
+                ));
+            }
+        };
+
+        self.expect(TokKind::Eq, "=")?;
+
+        if self.sep().is_some() {
+            return Err(self.error_at_span(
+                self.raw().span(),
+                "expected an indented value on the next line",
+                vec!["FLN value".to_owned()],
+            ));
+        }
+
+        let value_tok = self.raw();
+        let value_ctx = if value_tok.line_start {
+            Ctx::Aligned { col: value_tok.col }
+        } else {
+            let threshold = value_tok.line_indent.max(self.aligned_col());
+            Ctx::Inline { threshold }
+        };
+        self.ctx.push(value_ctx);
+        self.sep_taken = Some(self.pos);
+        let value = self.parse_value_spanned();
+        self.ctx.pop();
+        let value = value?;
+        let span = Span::new(name.span().start, value.span.end);
+        Ok(SpannedField { name, value, span })
+    }
+
+    fn skip_to_delim(&mut self, sep: TokKind, close: TokKind) {
+        let mut depth = 0_usize;
+        let start_pos = self.pos;
+        while self.raw().kind != TokKind::Eof {
+            let kind = self.raw().kind;
+            if depth == 0 && (kind == sep || kind == close) {
+                break;
+            }
+            match kind {
+                TokKind::LParen | TokKind::LBracket | TokKind::LBrace => depth += 1,
+                TokKind::RParen | TokKind::RBracket | TokKind::RBrace => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        if self.pos == start_pos && self.raw().kind != TokKind::Eof && self.raw().kind != close {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_record_entry(&mut self) {
+        let mut depth = 0_usize;
+        let start_pos = self.pos;
+        while self.raw().kind != TokKind::Eof {
+            if depth == 0
+                && (self.raw().kind == TokKind::Semi
+                    || self.raw().kind == TokKind::RBrace
+                    || (self.pos > start_pos && self.sep().is_some()))
+            {
+                break;
+            }
+            match self.raw().kind {
+                TokKind::LParen | TokKind::LBracket | TokKind::LBrace => depth += 1,
+                TokKind::RParen | TokKind::RBracket | TokKind::RBrace => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
+        if self.pos == start_pos
+            && self.raw().kind != TokKind::Eof
+            && self.raw().kind != TokKind::RBrace
+            && self.raw().kind != TokKind::Semi
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn decode_number(
+        &self,
+        tok: Tok,
+        kind: NumberKind,
+        negative: bool,
+        span: Span,
+    ) -> Result<SpannedValue, ParseError> {
+        let text = self.tok_text(tok);
+        let value_kind = match kind {
+            NumberKind::Integer { suffix, .. } => {
+                let value = self.decode_integer(text, suffix, negative, span)?;
+                SpannedValueKind::Int { value, suffix }
+            }
+            NumberKind::Float { suffix } => {
+                let value = self.decode_float(text, suffix, negative, span)?;
+                SpannedValueKind::Float { value, suffix }
+            }
+            NumberKind::BigInt { .. } => {
+                let cleaned = bigint_digits(text);
+                let Some(decimal) = bigint_to_decimal(&cleaned) else {
+                    return Err(self.error_at_span(
+                        span,
+                        format!("invalid BigInt literal {text:?}"),
+                        vec!["BigInt literal".to_owned()],
+                    ));
+                };
+                SpannedValueKind::BigInt(BigInt::from_sign_and_decimal(negative, decimal))
+            }
+        };
+        Ok(SpannedValue::new(value_kind, span))
+    }
+
+    fn decode_integer(
+        &self,
+        text: &str,
+        suffix: Option<NumSuffix>,
+        negative: bool,
+        span: Span,
+    ) -> Result<i128, ParseError> {
+        if negative && suffix.is_some_and(NumSuffix::is_unsigned) {
+            return Err(self.error_at_span(
+                span,
+                format!("cannot negate unsigned integer literal {text}"),
+                vec!["non-negative unsigned integer".to_owned()],
+            ));
+        }
+        let Some(mag) = unsigned_integer_value(text) else {
+            return Err(self.error_at_span(
+                span,
+                format!("integer literal out of 128-bit range: {text}"),
+                vec!["integer literal".to_owned()],
+            ));
+        };
+        let signed = if negative {
+            if mag == i128::MIN.unsigned_abs() {
+                i128::MIN
+            } else if let Ok(pos) = i128::try_from(mag) {
+                -pos
+            } else {
+                return Err(self.error_at_span(
+                    span,
+                    format!("integer literal out of 128-bit signed range: -{text}"),
+                    vec!["signed 128-bit integer".to_owned()],
+                ));
+            }
+        } else if let Ok(pos) = i128::try_from(mag) {
+            pos
+        } else {
+            return Err(self.error_at_span(
+                span,
+                format!("integer literal out of 128-bit signed range: {text}"),
+                vec!["signed 128-bit integer".to_owned()],
+            ));
+        };
+
+        if let Some(suf) = suffix
+            && !fits_suffix(signed, suf)
+        {
+            return Err(self.error_at_span(
+                span,
+                format!(
+                    "integer literal {signed} out of range for `{}`",
+                    suf.as_str()
+                ),
+                vec![suf.as_str().to_owned()],
+            ));
+        }
+
+        Ok(signed)
+    }
+
+    fn decode_float(
+        &self,
+        text: &str,
+        suffix: Option<NumSuffix>,
+        negative: bool,
+        span: Span,
+    ) -> Result<Float, ParseError> {
+        let raw = match suffix {
+            Some(NumSuffix::Float32) => float32_value(text).map(f64::from),
+            _ => number_value(text),
+        };
+        let Some(num) = raw else {
+            return Err(self.error_at_span(
+                span,
+                format!("invalid floating-point literal {text:?}"),
+                vec!["floating-point number".to_owned()],
+            ));
+        };
+        let value = if negative { -num } else { num };
+        Ok(Float::new(value))
+    }
+
+    fn expect(&mut self, kind: TokKind, label: &str) -> Result<Tok, ParseError> {
+        let tok = self.raw();
+        if tok.kind == kind {
+            self.pos += 1;
+            Ok(tok)
+        } else if tok.kind == TokKind::Eof {
+            Err(self.error_at_span(
+                tok.span(),
+                format!("unexpected end of input, expected `{label}`"),
+                vec![label.to_owned()],
+            ))
+        } else {
+            Err(self.error_at_span(
+                tok.span(),
+                format!("expected `{label}`, found {:?}", self.tok_text(tok)),
+                vec![label.to_owned()],
+            ))
+        }
+    }
+
+    fn expect_closer(&mut self, kind: TokKind, label: &str) -> Result<usize, ParseError> {
+        match self.expect(kind, label) {
+            Ok(tok) => Ok(tok.end),
+            Err(err) if self.recovery == RecoveryMode::Recover => {
+                self.errors.push(err);
+                Ok(self.raw().start)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), ParseError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(self.error_at_span(
+                self.raw().span(),
+                "maximum nesting depth exceeded",
+                Vec::new(),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn ensure_lexed(&mut self) -> Result<(), ParseError> {
+        if self.toks.is_none() {
+            let (toks, errors) = tokenize_recover(&self.source_name, self.input);
+            if let Some(first) = errors.into_iter().next() {
+                return Err(first);
+            }
+            self.toks = Some(toks);
+        }
+        Ok(())
+    }
+
+    fn raw(&self) -> Tok {
+        let toks = self
+            .toks
+            .as_ref()
+            .expect("lexer initialized before reading");
+        toks[self.pos.min(toks.len() - 1)]
+    }
+
+    fn peek(&self, offset: usize) -> Tok {
+        let toks = self
+            .toks
+            .as_ref()
+            .expect("lexer initialized before reading");
+        toks[(self.pos + offset).min(toks.len() - 1)]
+    }
+
+    fn adjacent(&self) -> bool {
+        if self.pos == 0 {
+            return false;
+        }
+        let toks = self
+            .toks
+            .as_ref()
+            .expect("lexer initialized before reading");
+        let prev = toks[self.pos - 1];
+        self.raw().start == prev.end
+    }
+
+    fn tok_text(&self, tok: Tok) -> &'src str {
+        &self.input[tok.start..tok.end]
+    }
+
+    fn at_arg_start(&self) -> bool {
+        matches!(
+            self.raw().kind,
+            TokKind::LParen
+                | TokKind::LBracket
+                | TokKind::LBrace
+                | TokKind::True
+                | TokKind::False
+                | TokKind::Number(_)
+                | TokKind::String
+                | TokKind::Con
+        )
+    }
+
+    fn aligned_col(&self) -> u32 {
+        self.ctx
+            .iter()
+            .rev()
+            .find_map(|ctx| match *ctx {
+                Ctx::Aligned { col } => Some(col),
+                Ctx::Inline { .. } | Ctx::Bracket => None,
+            })
+            .unwrap_or(0)
+    }
+
+    fn sep(&self) -> Option<Sep> {
+        let tok = self.raw();
+        if tok.kind == TokKind::Eof {
+            return Some(Sep::End);
+        }
+        if self.sep_taken == Some(self.pos) {
+            return None;
+        }
+        let &ctx = self.ctx.last()?;
+        match ctx {
+            Ctx::Bracket => {
+                if tok.kind.is_closer() {
+                    None
+                } else if tok.line_start && (tok.col == 0 || tok.col < self.aligned_col()) {
+                    Some(Sep::End)
+                } else {
+                    None
+                }
+            }
+            Ctx::Aligned { col } => {
+                if !tok.line_start || tok.col > col {
+                    None
+                } else if tok.col == col {
+                    Some(Sep::Next)
+                } else {
+                    Some(Sep::End)
+                }
+            }
+            Ctx::Inline { threshold } => {
+                if tok.line_start && tok.col <= threshold {
+                    Some(Sep::End)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn error_at_span(
+        &self,
+        span: Span,
+        message: impl Into<String>,
+        expected: Vec<String>,
+    ) -> ParseError {
+        make_error(&self.source_name, self.input, span, message, expected)
+    }
+}
+
+fn fits_suffix(value: i128, suffix: NumSuffix) -> bool {
+    match suffix {
+        NumSuffix::Int8 => i8::try_from(value).is_ok(),
+        NumSuffix::Int16 => i16::try_from(value).is_ok(),
+        NumSuffix::Int32 => i32::try_from(value).is_ok(),
+        NumSuffix::Int64 => i64::try_from(value).is_ok(),
+        NumSuffix::UInt8 => u8::try_from(value).is_ok(),
+        NumSuffix::UInt16 => u16::try_from(value).is_ok(),
+        NumSuffix::UInt32 => u32::try_from(value).is_ok(),
+        NumSuffix::UInt64 => u64::try_from(value).is_ok(),
+        NumSuffix::Float32 => true,
+    }
+}
+
+fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError>) {
+    let bytes = input.as_bytes();
+    let mut pos = 0_usize;
+    let mut col = 0_u32;
+    let mut line_has_token = false;
+    let mut line_indent = 0_u32;
+    let mut toks = Vec::new();
+    let mut errors = Vec::new();
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        match b {
+            b' ' => {
+                pos += 1;
+                col += 1;
+            }
+            b'\t' => {
+                errors.push(make_error(
+                    source_name,
+                    input,
+                    Span::new(pos, pos + 1),
+                    "tab character: FLN layout is indented with spaces",
+                    vec!["space".to_owned()],
+                ));
+                pos += 1;
+                col += 1;
+            }
+            b'\n' => {
+                pos += 1;
+                col = 0;
+                line_has_token = false;
+            }
+            b'\r' if bytes.get(pos + 1) == Some(&b'\n') => {
+                pos += 2;
+                col = 0;
+                line_has_token = false;
+            }
+            b'/' if bytes.get(pos + 1) == Some(&b'/') => {
+                let (end, _) = scan_line_comment(input, pos).expect("starts with //");
+                advance_col(&input[pos..end], &mut col, &mut line_has_token, true);
+                pos = end;
+            }
+            b'/' if bytes.get(pos + 1) == Some(&b'*') => {
+                let end = scan_block_comment_recover(input, pos, |err| {
+                    errors.push(make_error(
+                        source_name,
+                        input,
+                        Span::new(err.start, (err.start + 2).min(input.len())),
+                        err.to_string(),
+                        vec!["*/".to_owned()],
+                    ));
+                });
+                advance_col(&input[pos..end], &mut col, &mut line_has_token, true);
+                pos = end;
+            }
+            _ => {
+                let start = pos;
+                let tok_col = col;
+                let is_line_start = !line_has_token;
+                if is_line_start {
+                    line_indent = tok_col;
+                }
+                let (end, kind) = scan_token_recover(source_name, input, start, &mut errors);
+                toks.push(Tok {
+                    kind,
+                    start,
+                    end,
+                    col: tok_col,
+                    line_start: is_line_start,
+                    line_indent,
+                });
+                line_has_token = true;
+                advance_col(&input[start..end], &mut col, &mut line_has_token, false);
+                pos = end;
+            }
+        }
+    }
+
+    toks.push(Tok {
+        kind: TokKind::Eof,
+        start: input.len(),
+        end: input.len(),
+        col,
+        line_start: !line_has_token,
+        line_indent: if line_has_token { line_indent } else { col },
+    });
+    (toks, errors)
+}
+
+fn scan_token_recover(
+    source_name: &str,
+    input: &str,
+    start: usize,
+    errors: &mut Vec<ParseError>,
+) -> (usize, TokKind) {
+    let bytes = input.as_bytes();
+    let b = bytes[start];
+    match b {
+        b'(' => (start + 1, TokKind::LParen),
+        b')' => (start + 1, TokKind::RParen),
+        b'[' => (start + 1, TokKind::LBracket),
+        b']' => (start + 1, TokKind::RBracket),
+        b'{' => (start + 1, TokKind::LBrace),
+        b'}' => (start + 1, TokKind::RBrace),
+        b',' => (start + 1, TokKind::Comma),
+        b';' => (start + 1, TokKind::Semi),
+        b'=' => (start + 1, TokKind::Eq),
+        b'-' => (start + 1, TokKind::Minus),
+        b'.' if bytes.get(start + 1).is_some_and(u8::is_ascii_digit) => {
+            let scanned = scan_number_recover(input, start, |err| {
+                errors.push(make_error(
+                    source_name,
+                    input,
+                    Span::new(err.start, err.end),
+                    err.to_string(),
+                    vec!["number with leading 0".to_owned()],
+                ));
+            });
+            (scanned.end, TokKind::Number(scanned.kind))
+        }
+        b'.' => (start + 1, TokKind::Dot),
+        b'0'..=b'9' => {
+            let scanned = scan_number_recover(input, start, |err| {
+                errors.push(make_error(
+                    source_name,
+                    input,
+                    Span::new(err.start, err.end),
+                    err.to_string(),
+                    vec!["valid numeric literal".to_owned()],
+                ));
+            });
+            (scanned.end, TokKind::Number(scanned.kind))
+        }
+        b'"' => {
+            let outcome = scan_string_recover(input, start, InterpolationMode::Reject, |err| {
+                errors.push(make_error(
+                    source_name,
+                    input,
+                    Span::new(err.start, err.end),
+                    err.to_string(),
+                    vec!["valid string literal".to_owned()],
+                ));
+            });
+            match outcome {
+                StringScanOutcome::Closed { end, .. } | StringScanOutcome::Hole { end } => {
+                    (end, TokKind::String)
+                }
+            }
+        }
+        b'r' if raw_string_hashes(input, start).is_some() => {
+            let outcome = scan_raw_string_recover(input, start, |err| {
+                errors.push(make_error(
+                    source_name,
+                    input,
+                    Span::new(err.start, err.end),
+                    err.to_string(),
+                    vec!["closing raw string delimiter".to_owned()],
+                ));
+            });
+            match outcome {
+                StringScanOutcome::Closed { end, .. } | StringScanOutcome::Hole { end } => {
+                    (end, TokKind::String)
+                }
+            }
+        }
+        _ => scan_word_or_unexpected(source_name, input, start, errors),
+    }
+}
+
+fn scan_word_or_unexpected(
+    source_name: &str,
+    input: &str,
+    start: usize,
+    errors: &mut Vec<ParseError>,
+) -> (usize, TokKind) {
+    let ch = input[start..]
+        .chars()
+        .next()
+        .expect("start is within input");
+    if is_ident_start(ch) || is_con_start(ch) {
+        let mut end = start + ch.len_utf8();
+        while let Some(next) = input[end..].chars().next() {
+            if is_ident_continue(next) {
+                end += next.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let word = &input[start..end];
+        let kind = if word == "true" {
+            TokKind::True
+        } else if word == "false" {
+            TokKind::False
+        } else if word == "_" {
+            TokKind::Keyword
+        } else if is_con_start(ch) {
+            TokKind::Con
+        } else if is_record_label_keyword(word) {
+            TokKind::RecordLabelKw
+        } else if is_reserved_keyword(word) {
+            TokKind::Keyword
+        } else {
+            TokKind::Ident
+        };
+        (end, kind)
+    } else {
+        let end = start + ch.len_utf8();
+        errors.push(make_error(
+            source_name,
+            input,
+            Span::new(start, end),
+            format!("unexpected character {ch:?}"),
+            vec!["FLN token".to_owned()],
+        ));
+        (end, TokKind::Unknown)
+    }
+}
+
+fn advance_col(slice: &str, col: &mut u32, line_has_token: &mut bool, is_trivia: bool) {
+    if let Some((_, tail)) = slice.rsplit_once('\n') {
+        *col = u32::try_from(tail.chars().count()).unwrap_or(u32::MAX);
+        *line_has_token = !is_trivia;
+    } else {
+        let delta = u32::try_from(slice.chars().count()).unwrap_or(u32::MAX);
+        *col = col.saturating_add(delta);
+    }
+}
+
+fn make_error(
+    source_name: &str,
+    input: &str,
+    span: Span,
+    message: impl Into<String>,
+    expected: Vec<String>,
+) -> ParseError {
+    let (line, column) = line_and_column(input, span.start);
+    ParseError {
+        source_name: source_name.to_owned(),
+        span,
+        line,
+        column,
+        message: message.into(),
+        expected,
+    }
+}
+
+fn line_and_column(input: &str, offset: usize) -> (usize, usize) {
+    let prefix = &input[..offset.min(input.len())];
+    let mut line = 1_usize;
+    let mut column = 1_usize;
+    for ch in prefix.chars() {
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}

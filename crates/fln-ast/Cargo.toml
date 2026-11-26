@@ -1,0 +1,23 @@
+[package]
+name = "fln-ast"
+description = "AST, layout-aware parser, and pretty printer for FLN (Flick Notation)"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+fln-literals.workspace = true
+serde = { workspace = true, optional = true }
