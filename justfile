@@ -42,6 +42,11 @@ wasm:
     cargo check -p fln --no-default-features --target wasm32-unknown-unknown
     cargo check -p fln --no-default-features --features serde --target wasm32-unknown-unknown
 
+# Run literal and AST parsing benchmarks
+bench:
+    cargo bench -p fln-literals --bench literals
+    cargo bench -p fln-ast --bench parse
+
 # Run all test suites
 test: unit feature-test
 

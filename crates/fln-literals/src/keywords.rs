@@ -161,7 +161,12 @@ impl Keyword {
     ];
 
     /// Parses a Flick reserved keyword from its exact spelling.
+    #[inline]
     pub fn parse(word: &str) -> Option<Self> {
+        let bytes = word.as_bytes();
+        if !(2..=8).contains(&bytes.len()) || !bytes[0].is_ascii_lowercase() {
+            return None;
+        }
         match word {
             "as" => Some(Self::As),
             "assert" => Some(Self::Assert),
@@ -308,58 +313,87 @@ pub const RESERVED_KEYWORDS: &[&str] = &[
 ];
 
 /// Returns `true` if `word` is a reserved keyword in Flick.
+#[inline]
 pub fn is_reserved_keyword(word: &str) -> bool {
     Keyword::parse(word).is_some()
 }
 
 /// Returns `true` for reserved words that Flick still permits as explicit record field labels
 /// (`orelse`, `catch`, `echo`, and `todo`).
+#[inline]
 pub fn is_record_label_keyword(word: &str) -> bool {
     Keyword::parse(word).is_some_and(Keyword::is_record_label)
 }
 
 /// Returns `true` if `ch` can start a lowercase Flick identifier (`[a-z_]`).
+#[inline]
 pub const fn is_ident_start(ch: char) -> bool {
     ch.is_ascii_lowercase() || ch == '_'
 }
 
 /// Returns `true` if `ch` can start an uppercase Flick constructor or module name (`[A-Z]`).
+#[inline]
 pub const fn is_con_start(ch: char) -> bool {
     ch.is_ascii_uppercase()
 }
 
 /// Returns `true` if `ch` can continue a Flick identifier or constructor name (`[A-Za-z0-9_]`).
+#[inline]
 pub const fn is_ident_continue(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 /// Returns `true` if `s` is a valid non-keyword lowercase identifier (and not bare `_`).
+#[inline]
 pub fn is_valid_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
+    let bytes = s.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
         return false;
     };
-    s != "_" && is_ident_start(first) && chars.all(is_ident_continue) && !is_reserved_keyword(s)
+    s != "_"
+        && (first.is_ascii_lowercase() || first == b'_')
+        && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        && !is_reserved_keyword(s)
 }
 
 /// Returns `true` if `s` is a valid uppercase constructor or module segment name.
+#[inline]
 pub fn is_valid_con(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
+    let bytes = s.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
         return false;
     };
-    is_con_start(first) && chars.all(is_ident_continue)
+    first.is_ascii_uppercase() && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Returns `true` if `s` is a valid Flick module name (`App`, `App.Auth.Users`).
+#[inline]
 pub fn is_valid_module_name(s: &str) -> bool {
-    !s.is_empty() && s.split('.').all(is_valid_con)
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut seg_start = true;
+    for &b in bytes {
+        if seg_start {
+            if !b.is_ascii_uppercase() {
+                return false;
+            }
+            seg_start = false;
+        } else if b == b'.' {
+            seg_start = true;
+        } else if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return false;
+        }
+    }
+    !seg_start
 }
 
 /// Returns `true` if `s` is a valid Flick record field label.
 ///
 /// Flick permits lowercase non-keyword identifiers, capitalized names, and the
 /// four record-label keywords `orelse`, `catch`, `echo`, and `todo`.
+#[inline]
 pub fn is_valid_record_field(s: &str) -> bool {
     is_valid_ident(s) || is_valid_con(s) || is_record_label_keyword(s)
 }

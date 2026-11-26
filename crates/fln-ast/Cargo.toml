@@ -21,3 +21,7 @@ serde = ["dep:serde"]
 [dependencies]
 fln-literals.workspace = true
 serde = { workspace = true, optional = true }
+
+[[bench]]
+name = "parse"
+harness = false

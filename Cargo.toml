@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/bondiano/fln"
@@ -34,9 +34,9 @@ module_name_repetitions = "allow"
 
 [workspace.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
-fln-ast = { path = "crates/fln-ast", version = "0.1.0" }
-fln-literals = { path = "crates/fln-literals", version = "0.1.0" }
-fln-macros = { path = "crates/fln-macros", version = "0.1.0" }
+fln-ast = { path = "crates/fln-ast", version = "0.1.1" }
+fln-literals = { path = "crates/fln-literals", version = "0.1.1" }
+fln-macros = { path = "crates/fln-macros", version = "0.1.1" }
 proc-macro2 = "1"
 proptest = "1"
 quote = "1"

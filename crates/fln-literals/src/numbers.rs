@@ -1,8 +1,10 @@
 //! Flick-compatible number and `BigInt` scanning, validation, and decoding.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Write as _;
+use std::str;
 
 /// Little-endian base 10^9 limb radix used by [`bigint_to_decimal`].
 const LIMB_BASE: u64 = 1_000_000_000;
@@ -22,6 +24,7 @@ pub enum Radix {
 
 impl Radix {
     /// Returns the numeric base (`2`, `8`, `10`, or `16`).
+    #[inline]
     pub const fn base(self) -> u32 {
         match self {
             Self::Binary => 2,
@@ -57,17 +60,18 @@ pub enum NumSuffix {
 
 impl NumSuffix {
     /// Parses a suffix identifier such as `"i32"` or `"f32"`.
+    #[inline]
     pub fn from_suffix(s: &str) -> Option<Self> {
-        match s {
-            "i8" => Some(Self::Int8),
-            "i16" => Some(Self::Int16),
-            "i32" => Some(Self::Int32),
-            "i64" => Some(Self::Int64),
-            "u8" => Some(Self::UInt8),
-            "u16" => Some(Self::UInt16),
-            "u32" => Some(Self::UInt32),
-            "u64" => Some(Self::UInt64),
-            "f32" => Some(Self::Float32),
+        match s.as_bytes() {
+            b"i8" => Some(Self::Int8),
+            b"i16" => Some(Self::Int16),
+            b"i32" => Some(Self::Int32),
+            b"i64" => Some(Self::Int64),
+            b"u8" => Some(Self::UInt8),
+            b"u16" => Some(Self::UInt16),
+            b"u32" => Some(Self::UInt32),
+            b"u64" => Some(Self::UInt64),
+            b"f32" => Some(Self::Float32),
             _ => None,
         }
     }
@@ -224,6 +228,7 @@ impl Error for NumberError {}
 /// `start + 1` (reporting any inner error first), then reports
 /// [`NumberErrorKind::LeadingDot`] over `start..end` and returns
 /// [`NumberKind::Float`], matching `flick-syntax`.
+#[inline]
 pub fn scan_number_recover(
     src: &str,
     start: usize,
@@ -258,11 +263,15 @@ fn scan_number_body(
     let mut pos = start;
     let mut problem: Option<(usize, usize, NumberErrorKind)> = None;
 
-    let radix = match (bytes.get(pos), bytes.get(pos + 1)) {
-        (Some(b'0'), Some(b'x' | b'X')) => Radix::Hex,
-        (Some(b'0'), Some(b'o' | b'O')) => Radix::Octal,
-        (Some(b'0'), Some(b'b' | b'B')) => Radix::Binary,
-        _ => Radix::Decimal,
+    let radix = if bytes.get(pos) == Some(&b'0') {
+        match bytes.get(pos + 1) {
+            Some(b'x' | b'X') => Radix::Hex,
+            Some(b'o' | b'O') => Radix::Octal,
+            Some(b'b' | b'B') => Radix::Binary,
+            _ => Radix::Decimal,
+        }
+    } else {
+        Radix::Decimal
     };
 
     let mut integer_only = true;
@@ -271,17 +280,20 @@ fn scan_number_body(
             && bytes
                 .get(pos + 1)
                 .is_some_and(|&b| b.is_ascii_digit() || b == b'_');
-        scan_digits(bytes, &mut pos, 10, &mut problem);
+        scan_decimal_digits(bytes, &mut pos, &mut problem);
         if leading_zero {
             problem.get_or_insert((start, pos, NumberErrorKind::LeadingZero));
         }
-        if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
-            integer_only = false;
-            pos += 1;
-            scan_digits(bytes, &mut pos, 10, &mut problem);
-        } else if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1) != Some(&b'.') {
-            pos += 1;
-            problem.get_or_insert((start, pos, NumberErrorKind::TrailingDot));
+        if bytes.get(pos) == Some(&b'.') {
+            let next = bytes.get(pos + 1);
+            if next.is_some_and(u8::is_ascii_digit) {
+                integer_only = false;
+                pos += 1;
+                scan_decimal_digits(bytes, &mut pos, &mut problem);
+            } else if next != Some(&b'.') {
+                pos += 1;
+                problem.get_or_insert((start, pos, NumberErrorKind::TrailingDot));
+            }
         }
         if matches!(bytes.get(pos), Some(b'e' | b'E')) {
             integer_only = false;
@@ -289,13 +301,13 @@ fn scan_number_body(
             if matches!(bytes.get(pos), Some(b'+' | b'-')) {
                 pos += 1;
             }
-            if !scan_digits(bytes, &mut pos, 10, &mut problem) {
+            if !scan_decimal_digits(bytes, &mut pos, &mut problem) {
                 problem.get_or_insert((start, pos, NumberErrorKind::MissingExponentDigits));
             }
         }
     } else {
         pos += 2;
-        if !scan_digits(bytes, &mut pos, radix.base(), &mut problem) {
+        if !scan_radix_digits(bytes, &mut pos, radix, &mut problem) {
             problem.get_or_insert((start, pos, NumberErrorKind::MissingRadixDigits));
         }
     }
@@ -396,42 +408,111 @@ fn scan_suffix(
     }
 }
 
-fn scan_digits(
+fn scan_decimal_digits(
     bytes: &[u8],
     pos: &mut usize,
-    base: u32,
     problem: &mut Option<(usize, usize, NumberErrorKind)>,
 ) -> bool {
-    let is_digit = |b: u8| char::from(b).is_digit(base);
     let start = *pos;
-    while let Some(&b) = bytes.get(*pos) {
-        if is_digit(b) {
-            *pos += 1;
+    let mut i = start;
+    let len = bytes.len();
+    while i < len && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i >= len || bytes[i] != b'_' {
+        *pos = i;
+        return i > start;
+    }
+    scan_digits_slow(bytes, pos, i, Radix::Decimal, problem)
+}
+
+#[inline]
+const fn is_radix_digit(b: u8, radix: Radix) -> bool {
+    match radix {
+        Radix::Binary => matches!(b, b'0' | b'1'),
+        Radix::Octal => matches!(b, b'0'..=b'7'),
+        Radix::Decimal => b.is_ascii_digit(),
+        Radix::Hex => b.is_ascii_hexdigit(),
+    }
+}
+
+#[inline]
+fn is_base_digit(b: u8, base: u32) -> bool {
+    match base {
+        2 => matches!(b, b'0' | b'1'),
+        8 => matches!(b, b'0'..=b'7'),
+        10 => b.is_ascii_digit(),
+        16 => b.is_ascii_hexdigit(),
+        _ => char::from(b).is_digit(base),
+    }
+}
+
+fn scan_radix_digits(
+    bytes: &[u8],
+    pos: &mut usize,
+    radix: Radix,
+    problem: &mut Option<(usize, usize, NumberErrorKind)>,
+) -> bool {
+    let start = *pos;
+    let mut i = start;
+    let len = bytes.len();
+    while i < len && is_radix_digit(bytes[i], radix) {
+        i += 1;
+    }
+    if i >= len || bytes[i] != b'_' {
+        *pos = i;
+        return i > start;
+    }
+    scan_digits_slow(bytes, pos, i, radix, problem)
+}
+
+fn scan_digits_slow(
+    bytes: &[u8],
+    pos: &mut usize,
+    mut i: usize,
+    radix: Radix,
+    problem: &mut Option<(usize, usize, NumberErrorKind)>,
+) -> bool {
+    let len = bytes.len();
+    let mut has_digit = i > *pos;
+    let mut prev_digit = has_digit;
+    while i < len {
+        let b = bytes[i];
+        if is_radix_digit(b, radix) {
+            has_digit = true;
+            prev_digit = true;
+            i += 1;
         } else if b == b'_' {
-            let after_digit = *pos > start && is_digit(bytes[*pos - 1]);
-            let before_digit = bytes.get(*pos + 1).copied().is_some_and(is_digit);
-            if !after_digit || !before_digit {
-                problem.get_or_insert((*pos, *pos + 1, NumberErrorKind::InvalidSeparator));
+            let next_digit = i + 1 < len && is_radix_digit(bytes[i + 1], radix);
+            if !prev_digit || !next_digit {
+                problem.get_or_insert((i, i + 1, NumberErrorKind::InvalidSeparator));
             }
-            *pos += 1;
+            prev_digit = false;
+            i += 1;
         } else {
             break;
         }
     }
-    bytes[start..*pos].iter().any(|&b| is_digit(b))
+    *pos = i;
+    has_digit
 }
 
+#[inline]
 const fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Detects a radix prefix (`0x`, `0o`, `0b`, case-insensitive) and returns `(base, rest)`.
+#[inline]
 pub fn radix(digits: &str) -> Option<(u32, &str)> {
-    let prefix = digits.get(..2)?;
-    let base = match prefix {
-        "0x" | "0X" => 16,
-        "0o" | "0O" => 8,
-        "0b" | "0B" => 2,
+    let bytes = digits.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'0' {
+        return None;
+    }
+    let base = match bytes[1] {
+        b'x' | b'X' => 16,
+        b'o' | b'O' => 8,
+        b'b' | b'B' => 2,
         _ => return None,
     };
     Some((base, &digits[2..]))
@@ -441,27 +522,62 @@ pub fn radix(digits: &str) -> Option<(u32, &str)> {
 ///
 /// Hexadecimal literals ending in `f32` (such as `0x1f32`) are NOT treated as
 /// having an `f32` suffix, matching Flick's lexer rules.
+#[inline]
 pub fn split_number_suffix(text: &str) -> (&str, Option<NumSuffix>) {
-    for (suffix_str, suffix) in [
-        ("i8", NumSuffix::Int8),
-        ("i16", NumSuffix::Int16),
-        ("i32", NumSuffix::Int32),
-        ("i64", NumSuffix::Int64),
-        ("u8", NumSuffix::UInt8),
-        ("u16", NumSuffix::UInt16),
-        ("u32", NumSuffix::UInt32),
-        ("u64", NumSuffix::UInt64),
-    ] {
-        if let Some(stem) = text.strip_suffix(suffix_str) {
-            return (stem, Some(suffix));
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len < 2 {
+        return (text, None);
+    }
+    match bytes[len - 1] {
+        b'8' => match bytes[len - 2] {
+            b'i' => (&text[..len - 2], Some(NumSuffix::Int8)),
+            b'u' => (&text[..len - 2], Some(NumSuffix::UInt8)),
+            _ => (text, None),
+        },
+        b'2' if len >= 3 && bytes[len - 2] == b'3' => match bytes[len - 3] {
+            b'i' => (&text[..len - 3], Some(NumSuffix::Int32)),
+            b'u' => (&text[..len - 3], Some(NumSuffix::UInt32)),
+            b'f' if !matches!(radix(text), Some((16, _))) => {
+                (&text[..len - 3], Some(NumSuffix::Float32))
+            }
+            _ => (text, None),
+        },
+        b'4' if len >= 3 && bytes[len - 2] == b'6' => match bytes[len - 3] {
+            b'i' => (&text[..len - 3], Some(NumSuffix::Int64)),
+            b'u' => (&text[..len - 3], Some(NumSuffix::UInt64)),
+            _ => (text, None),
+        },
+        b'6' if len >= 3 && bytes[len - 2] == b'1' => match bytes[len - 3] {
+            b'i' => (&text[..len - 3], Some(NumSuffix::Int16)),
+            b'u' => (&text[..len - 3], Some(NumSuffix::UInt16)),
+            _ => (text, None),
+        },
+        _ => (text, None),
+    }
+}
+
+/// Stack buffer size for stripping `_` separators without heap allocation.
+const CLEAN_STACK_BUF: usize = 64;
+
+fn clean_digits<'a>(stem: &'a str, buf: &'a mut [u8; CLEAN_STACK_BUF]) -> Cow<'a, str> {
+    let bytes = stem.as_bytes();
+    if !bytes.contains(&b'_') {
+        return Cow::Borrowed(stem);
+    }
+    if bytes.len() <= CLEAN_STACK_BUF {
+        let mut len = 0_usize;
+        for &b in bytes {
+            if b != b'_' {
+                buf[len] = b;
+                len += 1;
+            }
+        }
+        if let Ok(cleaned) = str::from_utf8(&buf[..len]) {
+            return Cow::Borrowed(cleaned);
         }
     }
-    if !matches!(radix(text), Some((16, _)))
-        && let Some(stem) = text.strip_suffix("f32")
-    {
-        return (stem, Some(NumSuffix::Float32));
-    }
-    (text, None)
+    Cow::Owned(stem.chars().filter(|&c| c != '_').collect())
 }
 
 /// Returns `true` if `text` is lexically written as an integer literal: in a
@@ -472,9 +588,10 @@ pub fn is_integer_literal(text: &str) -> bool {
     if suffix.is_some_and(NumSuffix::is_fractional) {
         return false;
     }
-    let digits: String = stem.chars().filter(|&c| c != '_').collect();
+    let mut buf = [0_u8; CLEAN_STACK_BUF];
+    let digits = clean_digits(stem, &mut buf);
     if let Some((base, rest)) = radix(&digits) {
-        !rest.is_empty() && rest.chars().all(|c| c.is_digit(base))
+        !rest.is_empty() && rest.bytes().all(|b| is_base_digit(b, base))
     } else {
         !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
     }
@@ -483,7 +600,8 @@ pub fn is_integer_literal(text: &str) -> bool {
 /// Decodes a Flick numeric token as an IEEE 754 `f64` (rounding radix literals to nearest-even).
 pub fn number_value(text: &str) -> Option<f64> {
     let (stem, _) = split_number_suffix(text);
-    let digits: String = stem.chars().filter(|&c| c != '_').collect();
+    let mut buf = [0_u8; CLEAN_STACK_BUF];
+    let digits = clean_digits(stem, &mut buf);
     match radix(&digits) {
         #[expect(
             clippy::cast_precision_loss,
@@ -497,7 +615,8 @@ pub fn number_value(text: &str) -> Option<f64> {
 /// Decodes a Flick numeric token directly into IEEE 754 `f32` without double-rounding.
 pub fn float32_value(text: &str) -> Option<f32> {
     let (stem, _) = split_number_suffix(text);
-    let digits: String = stem.chars().filter(|&c| c != '_').collect();
+    let mut buf = [0_u8; CLEAN_STACK_BUF];
+    let digits = clean_digits(stem, &mut buf);
     match radix(&digits) {
         #[expect(
             clippy::cast_precision_loss,
@@ -514,7 +633,8 @@ pub fn integer_value(text: &str) -> Option<i128> {
     if suffix.is_some_and(NumSuffix::is_fractional) {
         return None;
     }
-    let digits: String = stem.chars().filter(|&c| c != '_').collect();
+    let mut buf = [0_u8; CLEAN_STACK_BUF];
+    let digits = clean_digits(stem, &mut buf);
     match radix(&digits) {
         Some((base, rest)) => i128::from_str_radix(rest, base).ok(),
         None if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
@@ -530,7 +650,8 @@ pub fn unsigned_integer_value(text: &str) -> Option<u128> {
     if suffix.is_some_and(NumSuffix::is_fractional) {
         return None;
     }
-    let digits: String = stem.chars().filter(|&c| c != '_').collect();
+    let mut buf = [0_u8; CLEAN_STACK_BUF];
+    let digits = clean_digits(stem, &mut buf);
     match radix(&digits) {
         Some((base, rest)) => u128::from_str_radix(rest, base).ok(),
         None if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
@@ -543,7 +664,16 @@ pub fn unsigned_integer_value(text: &str) -> Option<u128> {
 /// Returns the digits of an integer or `BigInt` token with `_` and trailing `n` removed.
 pub fn bigint_digits(text: &str) -> String {
     let text = text.strip_suffix('n').unwrap_or(text);
-    text.chars().filter(|&c| c != '_').collect()
+    if !text.as_bytes().contains(&b'_') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch != '_' {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Decodes cleaned unsigned `BigInt` digits (as produced by [`bigint_digits`]) into `i128` if it fits.
@@ -573,8 +703,10 @@ pub fn bigint_signed_digits_value(digits: &str) -> Option<i128> {
 
 /// Decodes a `BigInt` token (`...n`) into `i128` if it fits in 128 signed bits.
 pub fn bigint_value(text: &str) -> Option<i128> {
-    text.strip_suffix('n')?;
-    bigint_digits_value(&bigint_digits(text))
+    let rest = text.strip_suffix('n')?;
+    let mut buf = [0_u8; CLEAN_STACK_BUF];
+    let digits = clean_digits(rest, &mut buf);
+    bigint_digits_value(&digits)
 }
 
 /// Converts cleaned unsigned `BigInt` digits (decimal, `0x`, `0o`, or `0b`) of

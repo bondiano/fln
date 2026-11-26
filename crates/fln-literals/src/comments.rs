@@ -34,25 +34,26 @@ impl Error for CommentError {}
 ///
 /// Returns the exclusive end byte offset (stopping before `\n` or `\r\n`) and
 /// the [`CommentKind`], or `None` if `src[start..]` does not start with `//`.
+#[inline]
 pub fn scan_line_comment(src: &str, start: usize) -> Option<(usize, CommentKind)> {
-    let rest = src.get(start..)?;
-    if !rest.starts_with("//") {
+    let bytes = src.as_bytes();
+    if bytes.get(start) != Some(&b'/') || bytes.get(start + 1) != Some(&b'/') {
         return None;
     }
-    let kind = if rest.starts_with("///") && !rest.starts_with("////") {
+    let kind = if bytes.get(start + 2) == Some(&b'/') && bytes.get(start + 3) != Some(&b'/') {
         CommentKind::Doc
     } else {
         CommentKind::Line
     };
-    let bytes = src.as_bytes();
     let mut pos = start + 2;
-    while pos < bytes.len() {
-        if bytes[pos] == b'\n' || (bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n')) {
-            break;
+    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n' || b == b'\r') {
+        let hit = pos + rel;
+        if bytes[hit] == b'\n' || bytes.get(hit + 1) == Some(&b'\n') {
+            return Some((hit, kind));
         }
-        pos += 1;
+        pos = hit + 1;
     }
-    Some((pos, kind))
+    Some((bytes.len(), kind))
 }
 
 /// Scans a nested `/* ... */` block comment starting at byte offset `start`
@@ -64,6 +65,7 @@ pub fn scan_line_comment(src: &str, start: usize) -> Option<(usize, CommentKind)
 /// lexers emit a single `BlockComment` token covering the remainder of input.
 /// If `src[start..]` does not begin with `/*`, invokes `on_error` and returns
 /// `start`.
+#[inline]
 pub fn scan_block_comment_recover(
     src: &str,
     start: usize,
@@ -76,11 +78,18 @@ pub fn scan_block_comment_recover(
     }
     let mut pos = start + 2;
     let mut depth = 1_usize;
-    while pos < bytes.len() && depth > 0 {
-        if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+    while depth > 0 {
+        let Some(rel) = bytes[pos..].iter().position(|&b| b == b'/' || b == b'*') else {
+            pos = bytes.len();
+            break;
+        };
+        pos += rel;
+        let b = bytes[pos];
+        let next = bytes.get(pos + 1).copied();
+        if b == b'/' && next == Some(b'*') {
             depth += 1;
             pos += 2;
-        } else if bytes[pos] == b'*' && bytes.get(pos + 1) == Some(&b'/') {
+        } else if b == b'*' && next == Some(b'/') {
             depth -= 1;
             pos += 2;
         } else {

@@ -12,9 +12,8 @@ use std::fmt;
 use std::mem;
 
 use fln_literals::{
-    InterpolationMode, NumSuffix, NumberKind, StringScanOutcome, bigint_digits, bigint_to_decimal,
-    decode_string, float32_value, is_con_start, is_ident_continue, is_ident_start,
-    is_record_label_keyword, is_reserved_keyword, number_value, raw_string_hashes,
+    InterpolationMode, Keyword, NumSuffix, NumberKind, StringScanOutcome, bigint_digits,
+    bigint_to_decimal, decode_string, float32_value, number_value, raw_string_hashes,
     scan_block_comment_recover, scan_line_comment, scan_number_recover, scan_raw_string_recover,
     scan_string_recover, unsigned_integer_value,
 };
@@ -223,7 +222,8 @@ enum RecoveryMode {
 pub struct Parser<'src> {
     source_name: String,
     input: &'src str,
-    toks: Option<Vec<Tok>>,
+    toks: Vec<Tok>,
+    lexed: bool,
     pos: usize,
     ctx: Vec<Ctx>,
     sep_taken: Option<usize>,
@@ -238,9 +238,10 @@ impl<'src> Parser<'src> {
         Self {
             source_name: source_name.into(),
             input,
-            toks: None,
+            toks: Vec::new(),
+            lexed: false,
             pos: 0,
-            ctx: Vec::new(),
+            ctx: Vec::with_capacity(16),
             sep_taken: None,
             depth: 0,
             recovery: RecoveryMode::FailFast,
@@ -250,10 +251,10 @@ impl<'src> Parser<'src> {
 
     /// Returns the current byte offset within the input.
     pub fn position(&self) -> usize {
-        self.toks
-            .as_ref()
-            .and_then(|toks| toks.get(self.pos))
-            .map_or(0, |tok| tok.start)
+        if !self.lexed {
+            return 0;
+        }
+        self.toks.get(self.pos).map_or(0, |tok| tok.start)
     }
 
     /// Returns the unparsed suffix of the input.
@@ -294,7 +295,8 @@ impl<'src> Parser<'src> {
         self.recovery = RecoveryMode::Recover;
         self.errors.clear();
         let (toks, lex_errors) = tokenize_recover(&self.source_name, self.input);
-        self.toks = Some(toks);
+        self.toks = toks;
+        self.lexed = true;
         self.pos = 0;
         self.errors.extend(lex_errors);
 
@@ -645,8 +647,12 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_record_contents(&mut self) -> Result<Vec<SpannedField>, ParseError> {
-        let mut fields = Vec::new();
-        let mut seen = HashSet::new();
+        /// Records with at most this many fields check duplicates linearly to
+        /// avoid allocating a `HashSet` per record.
+        const LINEAR_DUPLICATE_LIMIT: usize = 12;
+
+        let mut fields: Vec<SpannedField> = Vec::new();
+        let mut seen: Option<HashSet<&'src str>> = None;
         let mut first = true;
         loop {
             if self.raw().kind == TokKind::RBrace {
@@ -691,7 +697,25 @@ impl<'src> Parser<'src> {
             }
             match self.parse_record_field() {
                 Ok(field) => {
-                    if seen.insert(field.name.get_ref().clone()) {
+                    let name_span = field.name.span();
+                    let name_slice = &self.input[name_span.start..name_span.end];
+                    let is_unique = if let Some(set) = &mut seen {
+                        set.insert(name_slice)
+                    } else if fields.iter().any(|f| f.name.get_ref() == name_slice) {
+                        false
+                    } else {
+                        if fields.len() >= LINEAR_DUPLICATE_LIMIT {
+                            let mut set = HashSet::with_capacity(fields.len() * 2);
+                            for existing in &fields {
+                                let sp = existing.name.span();
+                                set.insert(&self.input[sp.start..sp.end]);
+                            }
+                            set.insert(name_slice);
+                            seen = Some(set);
+                        }
+                        true
+                    };
+                    if is_unique {
                         fields.push(field);
                     } else {
                         let err = self.error_at_span(
@@ -984,45 +1008,42 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
+    #[inline]
     fn ensure_lexed(&mut self) -> Result<(), ParseError> {
-        if self.toks.is_none() {
+        if !self.lexed {
             let (toks, errors) = tokenize_recover(&self.source_name, self.input);
             if let Some(first) = errors.into_iter().next() {
                 return Err(first);
             }
-            self.toks = Some(toks);
+            self.toks = toks;
+            self.lexed = true;
         }
         Ok(())
     }
 
+    #[inline]
     fn raw(&self) -> Tok {
-        let toks = self
-            .toks
-            .as_ref()
-            .expect("lexer initialized before reading");
-        toks[self.pos.min(toks.len() - 1)]
+        debug_assert!(self.lexed, "lexer initialized before reading");
+        self.toks[self.pos.min(self.toks.len() - 1)]
     }
 
+    #[inline]
     fn peek(&self, offset: usize) -> Tok {
-        let toks = self
-            .toks
-            .as_ref()
-            .expect("lexer initialized before reading");
-        toks[(self.pos + offset).min(toks.len() - 1)]
+        debug_assert!(self.lexed, "lexer initialized before reading");
+        self.toks[(self.pos + offset).min(self.toks.len() - 1)]
     }
 
+    #[inline]
     fn adjacent(&self) -> bool {
         if self.pos == 0 {
             return false;
         }
-        let toks = self
-            .toks
-            .as_ref()
-            .expect("lexer initialized before reading");
-        let prev = toks[self.pos - 1];
+        debug_assert!(self.lexed, "lexer initialized before reading");
+        let prev = self.toks[self.pos - 1];
         self.raw().start == prev.end
     }
 
+    #[inline]
     fn tok_text(&self, tok: Tok) -> &'src str {
         &self.input[tok.start..tok.end]
     }
@@ -1116,19 +1137,25 @@ fn fits_suffix(value: i128, suffix: NumSuffix) -> bool {
 
 fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError>) {
     let bytes = input.as_bytes();
+    let len = bytes.len();
     let mut pos = 0_usize;
     let mut col = 0_u32;
     let mut line_has_token = false;
     let mut line_indent = 0_u32;
-    let mut toks = Vec::new();
+    let mut toks = Vec::with_capacity(len / 4 + 1);
     let mut errors = Vec::new();
 
-    while pos < bytes.len() {
+    while pos < len {
         let b = bytes[pos];
         match b {
             b' ' => {
+                let start = pos;
                 pos += 1;
-                col += 1;
+                while pos < len && bytes[pos] == b' ' {
+                    pos += 1;
+                }
+                let delta = u32::try_from(pos - start).unwrap_or(u32::MAX);
+                col = col.saturating_add(delta);
             }
             b'\t' => {
                 errors.push(make_error(
@@ -1139,7 +1166,7 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
                     vec!["space".to_owned()],
                 ));
                 pos += 1;
-                col += 1;
+                col = col.saturating_add(1);
             }
             b'\n' => {
                 pos += 1;
@@ -1153,7 +1180,7 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
             }
             b'/' if bytes.get(pos + 1) == Some(&b'/') => {
                 let (end, _) = scan_line_comment(input, pos).expect("starts with //");
-                advance_col(&input[pos..end], &mut col, &mut line_has_token, true);
+                advance_col_single_line(&input[pos..end], &mut col);
                 pos = end;
             }
             b'/' if bytes.get(pos + 1) == Some(&b'*') => {
@@ -1161,7 +1188,7 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
                     errors.push(make_error(
                         source_name,
                         input,
-                        Span::new(err.start, (err.start + 2).min(input.len())),
+                        Span::new(err.start, (err.start + 2).min(len)),
                         err.to_string(),
                         vec!["*/".to_owned()],
                     ));
@@ -1176,7 +1203,8 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
                 if is_line_start {
                     line_indent = tok_col;
                 }
-                let (end, kind) = scan_token_recover(source_name, input, start, &mut errors);
+                let (end, kind, ascii_single_line) =
+                    scan_token_recover(source_name, input, start, &mut errors);
                 toks.push(Tok {
                     kind,
                     start,
@@ -1186,7 +1214,12 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
                     line_indent,
                 });
                 line_has_token = true;
-                advance_col(&input[start..end], &mut col, &mut line_has_token, false);
+                if ascii_single_line {
+                    let delta = u32::try_from(end - start).unwrap_or(u32::MAX);
+                    col = col.saturating_add(delta);
+                } else {
+                    advance_col(&input[start..end], &mut col, &mut line_has_token, false);
+                }
                 pos = end;
             }
         }
@@ -1194,8 +1227,8 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
 
     toks.push(Tok {
         kind: TokKind::Eof,
-        start: input.len(),
-        end: input.len(),
+        start: len,
+        end: len,
         col,
         line_start: !line_has_token,
         line_indent: if line_has_token { line_indent } else { col },
@@ -1203,25 +1236,26 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
     (toks, errors)
 }
 
+#[inline]
 fn scan_token_recover(
     source_name: &str,
     input: &str,
     start: usize,
     errors: &mut Vec<ParseError>,
-) -> (usize, TokKind) {
+) -> (usize, TokKind, bool) {
     let bytes = input.as_bytes();
     let b = bytes[start];
     match b {
-        b'(' => (start + 1, TokKind::LParen),
-        b')' => (start + 1, TokKind::RParen),
-        b'[' => (start + 1, TokKind::LBracket),
-        b']' => (start + 1, TokKind::RBracket),
-        b'{' => (start + 1, TokKind::LBrace),
-        b'}' => (start + 1, TokKind::RBrace),
-        b',' => (start + 1, TokKind::Comma),
-        b';' => (start + 1, TokKind::Semi),
-        b'=' => (start + 1, TokKind::Eq),
-        b'-' => (start + 1, TokKind::Minus),
+        b'(' => (start + 1, TokKind::LParen, true),
+        b')' => (start + 1, TokKind::RParen, true),
+        b'[' => (start + 1, TokKind::LBracket, true),
+        b']' => (start + 1, TokKind::RBracket, true),
+        b'{' => (start + 1, TokKind::LBrace, true),
+        b'}' => (start + 1, TokKind::RBrace, true),
+        b',' => (start + 1, TokKind::Comma, true),
+        b';' => (start + 1, TokKind::Semi, true),
+        b'=' => (start + 1, TokKind::Eq, true),
+        b'-' => (start + 1, TokKind::Minus, true),
         b'.' if bytes.get(start + 1).is_some_and(u8::is_ascii_digit) => {
             let scanned = scan_number_recover(input, start, |err| {
                 errors.push(make_error(
@@ -1232,9 +1266,9 @@ fn scan_token_recover(
                     vec!["number with leading 0".to_owned()],
                 ));
             });
-            (scanned.end, TokKind::Number(scanned.kind))
+            (scanned.end, TokKind::Number(scanned.kind), true)
         }
-        b'.' => (start + 1, TokKind::Dot),
+        b'.' => (start + 1, TokKind::Dot, true),
         b'0'..=b'9' => {
             let scanned = scan_number_recover(input, start, |err| {
                 errors.push(make_error(
@@ -1245,7 +1279,7 @@ fn scan_token_recover(
                     vec!["valid numeric literal".to_owned()],
                 ));
             });
-            (scanned.end, TokKind::Number(scanned.kind))
+            (scanned.end, TokKind::Number(scanned.kind), true)
         }
         b'"' => {
             let outcome = scan_string_recover(input, start, InterpolationMode::Reject, |err| {
@@ -1259,7 +1293,7 @@ fn scan_token_recover(
             });
             match outcome {
                 StringScanOutcome::Closed { end, .. } | StringScanOutcome::Hole { end } => {
-                    (end, TokKind::String)
+                    (end, TokKind::String, false)
                 }
             }
         }
@@ -1275,70 +1309,80 @@ fn scan_token_recover(
             });
             match outcome {
                 StringScanOutcome::Closed { end, .. } | StringScanOutcome::Hole { end } => {
-                    (end, TokKind::String)
+                    (end, TokKind::String, false)
                 }
             }
         }
-        _ => scan_word_or_unexpected(source_name, input, start, errors),
+        b'a'..=b'z' | b'A'..=b'Z' | b'_' => scan_ascii_word(input, start),
+        _ => {
+            let ch = input[start..]
+                .chars()
+                .next()
+                .expect("start is within input");
+            let end = start + ch.len_utf8();
+            errors.push(make_error(
+                source_name,
+                input,
+                Span::new(start, end),
+                format!("unexpected character {ch:?}"),
+                vec!["FLN token".to_owned()],
+            ));
+            (end, TokKind::Unknown, false)
+        }
     }
 }
 
-fn scan_word_or_unexpected(
-    source_name: &str,
-    input: &str,
-    start: usize,
-    errors: &mut Vec<ParseError>,
-) -> (usize, TokKind) {
-    let ch = input[start..]
-        .chars()
-        .next()
-        .expect("start is within input");
-    if is_ident_start(ch) || is_con_start(ch) {
-        let mut end = start + ch.len_utf8();
-        while let Some(next) = input[end..].chars().next() {
-            if is_ident_continue(next) {
-                end += next.len_utf8();
-            } else {
-                break;
-            }
-        }
+#[inline]
+fn scan_ascii_word(input: &str, start: usize) -> (usize, TokKind, bool) {
+    let bytes = input.as_bytes();
+    let first = bytes[start];
+    let mut end = start + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    let kind = if first.is_ascii_uppercase() {
+        TokKind::Con
+    } else {
         let word = &input[start..end];
-        let kind = if word == "true" {
-            TokKind::True
-        } else if word == "false" {
-            TokKind::False
-        } else if word == "_" {
-            TokKind::Keyword
-        } else if is_con_start(ch) {
-            TokKind::Con
-        } else if is_record_label_keyword(word) {
-            TokKind::RecordLabelKw
-        } else if is_reserved_keyword(word) {
+        if word == "_" {
             TokKind::Keyword
         } else {
-            TokKind::Ident
-        };
-        (end, kind)
-    } else {
-        let end = start + ch.len_utf8();
-        errors.push(make_error(
-            source_name,
-            input,
-            Span::new(start, end),
-            format!("unexpected character {ch:?}"),
-            vec!["FLN token".to_owned()],
-        ));
-        (end, TokKind::Unknown)
-    }
+            match Keyword::parse(word) {
+                Some(Keyword::True) => TokKind::True,
+                Some(Keyword::False) => TokKind::False,
+                Some(kw) if kw.is_record_label() => TokKind::RecordLabelKw,
+                Some(_) => TokKind::Keyword,
+                None => TokKind::Ident,
+            }
+        }
+    };
+    (end, kind, true)
 }
 
-fn advance_col(slice: &str, col: &mut u32, line_has_token: &mut bool, is_trivia: bool) {
-    if let Some((_, tail)) = slice.rsplit_once('\n') {
-        *col = u32::try_from(tail.chars().count()).unwrap_or(u32::MAX);
-        *line_has_token = !is_trivia;
+#[inline]
+fn advance_col_single_line(slice: &str, col: &mut u32) {
+    let delta = if slice.is_ascii() {
+        u32::try_from(slice.len()).unwrap_or(u32::MAX)
     } else {
-        let delta = u32::try_from(slice.chars().count()).unwrap_or(u32::MAX);
-        *col = col.saturating_add(delta);
+        u32::try_from(slice.chars().count()).unwrap_or(u32::MAX)
+    };
+    *col = col.saturating_add(delta);
+}
+
+#[inline]
+fn advance_col(slice: &str, col: &mut u32, line_has_token: &mut bool, is_trivia: bool) {
+    if !slice.as_bytes().contains(&b'\n') {
+        advance_col_single_line(slice, col);
+        return;
+    }
+    if let Some((_, tail)) = slice.rsplit_once('\n') {
+        let delta = if tail.is_ascii() {
+            u32::try_from(tail.len()).unwrap_or(u32::MAX)
+        } else {
+            u32::try_from(tail.chars().count()).unwrap_or(u32::MAX)
+        };
+        *col = delta;
+        *line_has_token = !is_trivia;
     }
 }
 

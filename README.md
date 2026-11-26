@@ -208,6 +208,7 @@ just lint          # fmt --check, clippy -D warnings (all targets + isolated fea
 just test          # workspace unit/property/doc tests + isolated feature matrix
 just doc           # build rustdoc with -D warnings
 just wasm          # check wasm32-unknown-unknown and wasm32-wasip2 builds
+just bench         # run fln-literals and fln-ast parsing benchmarks
 just check         # full CI gate: lint + test + doc
 ```
 
