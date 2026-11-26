@@ -1,0 +1,21 @@
+// Sample FLN configuration (strict data subset of Flick)
+App.Config {
+  name = "fln-demo"
+  version = (0, 1, 0)
+  port = 8080
+  debug = true
+  timeout = 1.5
+  limit = 10_000_000_000_000_000_000_000n
+  banner = """
+    Hello from FLN
+      strict Flick data subset
+    """
+  pattern = r#"^[a-z]+$"#
+  /* nested /* block */ comment */
+  routes = [
+    Route { path = "/"; handler = Some "index" },
+    Route { path = "/health"; handler = None },
+  ]
+  offset = (-10, 20)
+  bounds = Range (-100) 100
+}

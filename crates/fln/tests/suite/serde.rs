@@ -1,0 +1,400 @@
+use std::collections::BTreeMap;
+
+use fln::serde::{
+    from_spanned_str, from_spanned_value, from_str, from_value, to_string, to_string_pretty,
+    to_string_strict, to_value,
+};
+use fln::{
+    BigInt, Error, LayoutOptions, PathSegment, Span, Spanned, Value, parse_spanned, parse_text,
+};
+use serde::{Deserialize, Serialize};
+
+#[test]
+fn primitives_tuples_arrays_options_and_bigint_round_trip() {
+    type NestedOpt = Option<Option<i32>>;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Primitives {
+        unit: (),
+        flag: bool,
+        small: i8,
+        big_signed: i128,
+        max_u128: u128,
+        huge: BigInt,
+        ratio: f64,
+        letter: char,
+        single: (i32,),
+        pair: (bool, String),
+        fixed: [u8; 3],
+        nested_opt: (NestedOpt, NestedOpt, NestedOpt),
+        span: Span,
+        raw: Value,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    struct FlatOpts {
+        #[serde(default)]
+        present: Option<String>,
+        #[serde(default)]
+        missing: Option<String>,
+        explicit_none: Option<i32>,
+        explicit_some: Option<i32>,
+    }
+
+    let sample = Primitives {
+        unit: (),
+        flag: true,
+        small: -7,
+        big_signed: i128::MIN,
+        max_u128: u128::MAX,
+        huge: BigInt::parse("1234567890123456789012345678901234567890n").expect("bigint"),
+        ratio: 3.25,
+        letter: 'λ',
+        single: (42,),
+        pair: (false, "ok".to_owned()),
+        fixed: [1, 2, 3],
+        nested_opt: (None, Some(None), Some(Some(9))),
+        span: Span::new(4, 12),
+        raw: parse_text("raw", r#"{ a = [1, 2]; b = "hi" }"#).expect("ast"),
+    };
+
+    let text = to_string(&sample).expect("serialize");
+    assert!(text.contains("single = (42,)"));
+    assert!(text.contains("1234567890123456789012345678901234567890n"));
+    let back: Primitives = from_str("prim.fln", &text).expect("round-trip");
+    assert_eq!(back, sample);
+    let back_spanned: Primitives = from_spanned_str("prim.fln", &text).expect("spanned round-trip");
+    assert_eq!(back_spanned, sample);
+
+    // Fixed-size array also decodes from FLN list syntax `[1, 2, 3]`.
+    assert_eq!(from_str::<[u8; 3]>("arr.fln", "[1, 2, 3]"), Ok([1, 2, 3]));
+    assert_eq!(
+        from_spanned_str::<[u8; 3]>("arr.fln", "[1, 2, 3]"),
+        Ok([1, 2, 3])
+    );
+
+    // TOML-style flat Option decoding (bare value as Some, omitted with default as None).
+    let flat_src = r#"{ present = "yes"; explicit_none = None; explicit_some = Some 5 }"#;
+    let decoded: FlatOpts = from_str("opt.fln", flat_src).expect("flat opts");
+    assert_eq!(
+        decoded,
+        FlatOpts {
+            present: Some("yes".to_owned()),
+            missing: None,
+            explicit_none: None,
+            explicit_some: Some(5),
+        }
+    );
+    let decoded_spanned: FlatOpts =
+        from_spanned_str("opt.fln", flat_src).expect("flat opts spanned");
+    assert_eq!(decoded_spanned, decoded);
+}
+
+#[test]
+fn enums_constructors_lowercase_tagged_and_untagged() {
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    enum DepSource {
+        Stdlib,
+        Path(String),
+        Pair(i32, bool),
+        Git {
+            url: String,
+            tag: String,
+        },
+        #[serde(rename = "Dep.Builtin")]
+        Builtin,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum TargetKind {
+        Node,
+        Browser,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum DepEntry {
+        Short(String),
+        Detailed { path: String, optional: bool },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "source_tag")]
+    enum Tagged {
+        Local { dir: String },
+        Remote { url: String },
+    }
+
+    let cases = [
+        (DepSource::Stdlib, "Stdlib"),
+        (DepSource::Path("../lib".to_owned()), r#"Path "../lib""#),
+        (DepSource::Pair(-3, true), "Pair (-3) true"),
+        (
+            DepSource::Git {
+                url: "https://example.com/a.git".to_owned(),
+                tag: "v1".to_owned(),
+            },
+            r#"Git { tag = "v1"; url = "https://example.com/a.git" }"#,
+        ),
+        (DepSource::Builtin, "Dep.Builtin"),
+    ];
+
+    for (item, expected_text) in cases {
+        let rendered = to_string(&item).expect("serialize enum");
+        assert_eq!(rendered, expected_text);
+        let back: DepSource = from_str("enum.fln", &rendered).expect("decode enum");
+        assert_eq!(back, item);
+        let back_spanned: DepSource =
+            from_spanned_str("enum.fln", &rendered).expect("decode spanned enum");
+        assert_eq!(back_spanned, item);
+    }
+
+    let mut targets = BTreeMap::new();
+    targets.insert(TargetKind::Node, 20_u32);
+    targets.insert(TargetKind::Browser, 2024_u32);
+    let targets_text = to_string(&targets).expect("enum-keyed map");
+    assert_eq!(targets_text, "{ browser = 2024; node = 20 }");
+    assert_eq!(
+        from_str::<BTreeMap<TargetKind, u32>>("t.fln", &targets_text),
+        Ok(targets.clone()),
+    );
+    assert_eq!(
+        from_spanned_str::<BTreeMap<TargetKind, u32>>("t.fln", &targets_text),
+        Ok(targets),
+    );
+
+    let short = DepEntry::Short("1.0.0".to_owned());
+    let detailed = DepEntry::Detailed {
+        path: "../pkg".to_owned(),
+        optional: true,
+    };
+    assert_eq!(
+        from_str::<DepEntry>("u1.fln", &to_string(&short).expect("s")),
+        Ok(short)
+    );
+    assert_eq!(
+        from_spanned_str::<DepEntry>("u2.fln", &to_string(&detailed).expect("d")),
+        Ok(detailed)
+    );
+
+    let tagged = Tagged::Local {
+        dir: "vendor".to_owned(),
+    };
+    let tagged_text = to_string(&tagged).expect("tagged");
+    assert_eq!(tagged_text, r#"{ dir = "vendor"; source_tag = "Local" }"#);
+    assert_eq!(from_str::<Tagged>("tag.fln", &tagged_text), Ok(tagged));
+}
+
+#[test]
+fn maps_records_flatten_and_non_record_keys() {
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    enum Mode {
+        Fast,
+        Custom { threads: u8 },
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Extra {
+        mode: Mode,
+        verbose: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Outer {
+        name: String,
+        #[serde(flatten)]
+        extra: Extra,
+    }
+
+    let valid_map = BTreeMap::from([("alpha".to_owned(), 1_i32), ("beta".to_owned(), 2_i32)]);
+    let valid_text = to_string(&valid_map).expect("valid map");
+    assert_eq!(valid_text, "{ alpha = 1; beta = 2 }");
+    assert_eq!(
+        from_str::<BTreeMap<String, i32>>("m1.fln", &valid_text),
+        Ok(valid_map),
+    );
+
+    // Kebab-case and Flick keyword map keys automatically use `Map [(k, v), ...]`.
+    let special_map = BTreeMap::from([("my-pkg".to_owned(), 1_i32), ("type".to_owned(), 2_i32)]);
+    let special_text = to_string(&special_map).expect("special map");
+    assert_eq!(special_text, r#"Map [("my-pkg", 1), ("type", 2)]"#);
+    assert_eq!(
+        from_str::<BTreeMap<String, i32>>("m2.fln", &special_text),
+        Ok(special_map.clone()),
+    );
+    assert_eq!(
+        from_spanned_str::<BTreeMap<String, i32>>("m2.fln", &special_text),
+        Ok(special_map),
+    );
+
+    // Non-string map keys also round-trip via `Map [(k, v), ...]`.
+    let int_map = BTreeMap::from([(1_i32, "one".to_owned()), (2_i32, "two".to_owned())]);
+    let int_text = to_string(&int_map).expect("int map");
+    assert_eq!(int_text, r#"Map [(1, "one"), (2, "two")]"#);
+    assert_eq!(
+        from_str::<BTreeMap<i32, String>>("m3.fln", &int_text),
+        Ok(int_map),
+    );
+
+    // `#[serde(flatten)]` renders as a flat record and handles enum fields inside.
+    let outer = Outer {
+        name: "app".to_owned(),
+        extra: Extra {
+            mode: Mode::Custom { threads: 4 },
+            verbose: true,
+        },
+    };
+    let outer_text = to_string(&outer).expect("flatten");
+    assert_eq!(
+        outer_text,
+        r#"{ mode = Custom { threads = 4 }; name = "app"; verbose = true }"#,
+    );
+    assert_eq!(from_str::<Outer>("flat.fln", &outer_text), Ok(outer));
+}
+
+#[test]
+fn spanned_serde_manifest_populates_spans_and_reports_exact_errors() {
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Server {
+        host: Spanned<String>,
+        port: u16,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Manifest {
+        name: Spanned<String>,
+        server: Server,
+        #[serde(default)]
+        tags: Vec<Spanned<String>>,
+        #[serde(default)]
+        deps: BTreeMap<Spanned<String>, Spanned<String>>,
+    }
+
+    let src = "\
+{
+  name = \"demo\"
+  server = {
+    host = \"localhost\"
+    port = 8080
+  }
+  tags = [\"alpha\", \"beta\"]
+  deps = {
+    http = \"1.2.0\"
+    json = \"0.9.0\"
+  }
+}";
+    let manifest: Manifest = from_spanned_str("flick.fln", src).expect("spanned manifest");
+    assert_eq!(manifest.name.get_ref(), "demo");
+    assert_eq!(&src[manifest.name.span().range()], "\"demo\"");
+    assert_eq!(&src[manifest.server.host.span().range()], "\"localhost\"");
+    assert_eq!(&src[manifest.tags[1].span().range()], "\"beta\"");
+
+    let dep_entries: Vec<(&str, &str, &str, &str)> = manifest
+        .deps
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.get_ref().as_str(),
+                &src[k.span().range()],
+                v.get_ref().as_str(),
+                &src[v.span().range()],
+            )
+        })
+        .collect();
+    assert_eq!(
+        dep_entries,
+        vec![
+            ("http", "http", "1.2.0", "\"1.2.0\""),
+            ("json", "json", "0.9.0", "\"0.9.0\""),
+        ]
+    );
+
+    // Pretty-printing serializes `Spanned<T>` transparently and round-trips.
+    let pretty = to_string_pretty(&manifest).expect("pretty");
+    let reparsed: Manifest = from_spanned_str("pretty.fln", &pretty).expect("reparse");
+    assert_eq!(reparsed.name.get_ref(), "demo");
+    assert_eq!(reparsed.server.port, 8080);
+
+    // Spanned `Map [("my-pkg", "1.0")]` also preserves key and value spans.
+    let map_src = r#"Map [("my-pkg", "1.0")]"#;
+    let map_ast = parse_spanned("deps.fln", map_src).expect("map ast");
+    let spanned_map: BTreeMap<Spanned<String>, Spanned<String>> =
+        from_spanned_value(&map_ast).expect("spanned map");
+    let (k, v) = spanned_map.iter().next().expect("1 entry");
+    assert_eq!(&map_src[k.span().range()], "\"my-pkg\"");
+    assert_eq!(&map_src[v.span().range()], "\"1.0\"");
+
+    // Unknown field reports exact span on the offending key and full field path.
+    let bad_key_src =
+        "{\n  name = \"demo\"\n  server = { host = \"a\"; port = 80 }\n  bogus = 1\n}";
+    let err = from_spanned_str::<Manifest>("bad_key.fln", bad_key_src)
+        .expect_err("unknown field rejected");
+    let Error::Decode(dec) = err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(&bad_key_src[dec.span().expect("span").range()], "bogus");
+    assert_eq!(dec.path(), &[PathSegment::Field("bogus".to_owned())]);
+
+    // Overflowing nested value reports exact value span and nested path.
+    let bad_port_src =
+        "{\n  name = \"demo\"\n  server = {\n    host = \"a\"\n    port = 99999\n  }\n}";
+    let err = from_spanned_str::<Manifest>("bad_port.fln", bad_port_src)
+        .expect_err("u16 overflow rejected");
+    let Error::Decode(dec) = err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(&bad_port_src[dec.span().expect("span").range()], "99999");
+    assert_eq!(
+        dec.path(),
+        &[
+            PathSegment::Field("server".to_owned()),
+            PathSegment::Field("port".to_owned()),
+        ]
+    );
+
+    // Unspanned `from_value` rejects `Spanned<T>` rather than fabricating `0..0`.
+    let unspanned_ast = parse_text("u.fln", src).expect("unspanned");
+    let err = from_value::<Manifest>(&unspanned_ast).expect_err("spanned requires spanned input");
+    assert!(err.message().contains("Spanned"));
+}
+
+#[test]
+fn serialization_rejects_non_finite_floats_strict_ints_and_invalid_struct_fields() {
+    #[derive(Serialize)]
+    struct InvalidField {
+        #[serde(rename = "schema-version")]
+        schema_version: u32,
+    }
+
+    #[derive(Serialize)]
+    struct KeywordField {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+
+    assert!(to_value(&f64::NAN).is_err());
+    assert!(to_string(&f64::INFINITY).is_err());
+    assert!(to_string(&f32::NEG_INFINITY).is_err());
+
+    assert!(to_string_strict(&i128::MAX, LayoutOptions::flick()).is_err());
+    assert_eq!(
+        to_string_strict(&u64::MAX, LayoutOptions::flick()),
+        Ok(u64::MAX.to_string()),
+    );
+
+    let err = to_value(&InvalidField { schema_version: 1 }).expect_err("kebab field rejected");
+    assert_eq!(
+        err.path(),
+        &[PathSegment::Field("schema-version".to_owned())]
+    );
+    assert!(err.message().contains("schema-version"));
+
+    let err = to_value(&KeywordField {
+        kind: "lib".to_owned(),
+    })
+    .expect_err("reserved keyword rejected");
+    assert_eq!(err.path(), &[PathSegment::Field("type".to_owned())]);
+}

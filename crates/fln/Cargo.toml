@@ -1,0 +1,34 @@
+[package]
+name = "fln"
+description = "FLN (Flick Notation) parsing, encoding, decoding, macros, and recursion schemes"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["macros", "uuid", "chrono"]
+macros = ["dep:fln-macros"]
+uuid = ["dep:uuid"]
+chrono = ["dep:chrono"]
+serde = ["dep:serde", "fln-ast/serde"]
+
+[dependencies]
+chrono = { workspace = true, optional = true }
+fln-ast.workspace = true
+fln-literals.workspace = true
+fln-macros = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+serde = { version = "1", features = ["derive"] }

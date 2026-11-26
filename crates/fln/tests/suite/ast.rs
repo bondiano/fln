@@ -1,0 +1,518 @@
+use std::collections::BTreeMap;
+
+use fln::literals::{NumSuffix, is_valid_con, is_valid_record_field};
+use fln::{
+    BigInt, Doc, FLICK_LINE_WIDTH, Float, LayoutOptions, PageWidth, Parser, RenderError,
+    RenderMode, Span, SpannedValueKind, Value, mk_list, mk_record, mk_tuple, parse_spanned,
+    parse_spanned_recover, parse_text, pretty_spanned_text, pretty_text, pretty_text_with_options,
+    pretty_with_header, render_spanned_text, render_text, try_pretty_text, try_render_text,
+};
+use proptest::prelude::*;
+
+fn gen_ident_tail() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop::sample::select(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+                .chars()
+                .collect::<Vec<_>>(),
+        ),
+        0..=10,
+    )
+    .prop_map(|cs| cs.into_iter().collect())
+}
+
+fn gen_record_field() -> impl Strategy<Value = String> {
+    let lower_first =
+        prop::sample::select("abcdefghijklmnopqrstuvwxyz_".chars().collect::<Vec<_>>());
+    let upper_first =
+        prop::sample::select("ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect::<Vec<_>>());
+    prop_oneof![
+        8 => (lower_first, gen_ident_tail()).prop_map(|(f, t)| format!("{f}{t}")),
+        2 => (upper_first, gen_ident_tail()).prop_map(|(f, t)| format!("{f}{t}")),
+        1 => prop::sample::select(vec![
+            "orelse".to_owned(),
+            "catch".to_owned(),
+            "echo".to_owned(),
+            "todo".to_owned(),
+        ]),
+    ]
+    .prop_filter("must be a valid Flick record field", |s| {
+        is_valid_record_field(s)
+    })
+}
+
+fn gen_con_name() -> impl Strategy<Value = String> {
+    let upper_first =
+        prop::sample::select("ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars().collect::<Vec<_>>());
+    (upper_first, gen_ident_tail())
+        .prop_map(|(f, t)| format!("{f}{t}"))
+        .prop_filter("must be a valid constructor", |s| is_valid_con(s))
+}
+
+fn gen_string_with_escapes() -> impl Strategy<Value = String> {
+    let char_strat = prop_oneof![
+        16 => any::<char>(),
+        1 => prop::sample::select(vec!['\\', '\n', '\r', '\t', '"', '\0', '0', '5', '{']),
+    ];
+    prop::collection::vec(char_strat, 0..=16).prop_map(|cs| cs.into_iter().collect())
+}
+
+fn gen_finite_float() -> impl Strategy<Value = Value> {
+    any::<f64>()
+        .prop_filter("FLN only represents finite floats", |f| f.is_finite())
+        .prop_map(Value::floating)
+}
+
+fn gen_bigint() -> impl Strategy<Value = Value> {
+    (
+        any::<bool>(),
+        prop::collection::vec(
+            prop::sample::select("0123456789".chars().collect::<Vec<_>>()),
+            1..=45,
+        ),
+    )
+        .prop_map(|(neg, digits)| {
+            let raw: String = digits.into_iter().collect();
+            let full = if neg {
+                format!("-{raw}n")
+            } else {
+                format!("{raw}n")
+            };
+            Value::BigInt(BigInt::parse(&full).expect("valid generated BigInt"))
+        })
+}
+
+fn gen_atomic_value() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        Just(Value::Unit),
+        any::<bool>().prop_map(Value::Bool),
+        any::<i128>().prop_map(Value::Int),
+        gen_bigint(),
+        gen_finite_float(),
+        gen_string_with_escapes().prop_map(Value::String),
+        gen_con_name().prop_map(Value::unit_constructor),
+        (prop::collection::vec(gen_con_name(), 1..=3), gen_con_name())
+            .prop_map(|(path, name)| Value::qualified_constructor(path, name, [])),
+    ]
+}
+
+fn gen_value() -> BoxedStrategy<Value> {
+    gen_atomic_value()
+        .prop_recursive(3, 64, 6, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 1..=5).prop_map(mk_tuple),
+                prop::collection::vec(inner.clone(), 0..=6).prop_map(mk_list),
+                prop::collection::vec((gen_record_field(), inner.clone()), 0..=6)
+                    .prop_map(mk_record),
+                (
+                    prop::collection::vec(gen_con_name(), 0..=2),
+                    gen_con_name(),
+                    prop::collection::vec(inner, 0..=4),
+                )
+                    .prop_map(|(path, name, args)| Value::qualified_constructor(path, name, args)),
+            ]
+        })
+        .boxed()
+}
+
+proptest! {
+    #[test]
+    fn prop_rendered_can_parse_back(val in gen_value()) {
+        let rendered = render_text(&val);
+        let reparsed = parse_text("<generated>", &rendered);
+        prop_assert_eq!(reparsed, Ok(val), "rendered: {}", rendered);
+    }
+
+    #[test]
+    fn prop_pretty_can_parse_back(val in gen_value()) {
+        let pretty = pretty_text(&val);
+        let reparsed = parse_text("<generated>", &pretty);
+        prop_assert_eq!(reparsed, Ok(val), "pretty:\n{}", pretty);
+    }
+
+    #[test]
+    fn prop_pretty_narrow_can_parse_back(val in gen_value()) {
+        let opts = LayoutOptions {
+            page_width: PageWidth::AvailablePerLine {
+                line_width: 24,
+                ribbon_fraction: 1.0,
+            },
+        };
+        let pretty = pretty_text_with_options(&val, opts);
+        let reparsed = parse_text("<generated>", &pretty);
+        prop_assert_eq!(reparsed, Ok(val), "narrow pretty:\n{}", pretty);
+    }
+}
+
+#[test]
+fn empty_containers_and_unit() {
+    assert_eq!(parse_text("t", "()"), Ok(Value::Unit));
+    assert_eq!(parse_text("t", "[ ]"), Ok(Value::List(Vec::new())));
+    assert_eq!(parse_text("t", "{ }"), Ok(Value::Record(BTreeMap::new())));
+}
+
+#[test]
+fn flick_negative_arg_and_application_rules() {
+    assert_eq!(
+        parse_text("t", "Point (-1) (-2)"),
+        Ok(Value::constructor(
+            "Point",
+            [Value::Int(-1), Value::Int(-2)]
+        )),
+    );
+    assert_eq!(
+        render_text(&Value::constructor(
+            "Point",
+            [Value::Int(-1), Value::Int(-2)]
+        )),
+        "Point (-1) (-2)",
+    );
+    assert!(parse_text("t", "Point -1").is_err());
+    assert!(parse_text("t", "Big -10n").is_err());
+    assert!(parse_text("t", "Real -1.5").is_err());
+
+    // Bare negative values work directly outside constructor argument position.
+    assert_eq!(parse_text("t", "-42"), Ok(Value::Int(-42)));
+    assert_eq!(
+        parse_text("t", "[-1, -2.5, -3n]"),
+        Ok(mk_list([
+            Value::Int(-1),
+            Value::floating(-2.5),
+            Value::bigint(-3_i32),
+        ])),
+    );
+
+    // Juxtaposition vs parenthesized nested constructor.
+    assert_eq!(
+        parse_text("t", "Pair None 1"),
+        Ok(Value::constructor(
+            "Pair",
+            [Value::unit_constructor("None"), Value::Int(1)],
+        )),
+    );
+    assert_eq!(
+        parse_text("t", "Some (Ok 1)"),
+        Ok(Value::constructor(
+            "Some",
+            [Value::constructor("Ok", [Value::Int(1)])],
+        )),
+    );
+    assert_eq!(
+        render_text(&Value::constructor(
+            "Some",
+            [Value::constructor("Ok", [Value::Int(1)])],
+        )),
+        "Some (Ok 1)",
+    );
+}
+
+#[test]
+fn qualified_constructors_require_adjacent_uppercase_segments() {
+    assert_eq!(
+        parse_text("t", "App.Auth.User \"Ada\" 30"),
+        Ok(Value::qualified_constructor(
+            ["App", "Auth"],
+            "User",
+            [Value::string("Ada"), Value::Int(30)],
+        )),
+    );
+    assert!(parse_text("t", "App . User").is_err());
+    assert!(parse_text("t", "App.user").is_err());
+}
+
+#[test]
+fn layout_records_and_indented_values() {
+    let src = "\
+{
+  host = \"localhost\"
+  port = 8080
+  nested =
+    {
+      a = 1
+      b = 2
+    }
+  user = User
+    \"Ada\"
+    {
+      active = true
+    }
+  orelse = 1
+  catch = 2
+  echo = 3
+  todo = 4
+}";
+    let parsed = parse_text("layout.fln", src).expect("valid layout record");
+    let rendered = render_text(&parsed);
+    assert_eq!(parse_text("reparse", &rendered), Ok(parsed.clone()));
+
+    // Same-line opening brace style `{ a = 1\n  b = 2 }`.
+    let inline_open = "{ a = 1\n  b = 2 }";
+    assert_eq!(
+        parse_text("inline", inline_open),
+        Ok(mk_record([("a", Value::Int(1)), ("b", Value::Int(2))])),
+    );
+
+    // Semicolon separated with optional trailing semicolon.
+    assert_eq!(
+        parse_text("semi", "{ a = 1; b = 2; }"),
+        Ok(mk_record([("a", Value::Int(1)), ("b", Value::Int(2))])),
+    );
+
+    // Unindented value on the next line must fail.
+    let bad_indent = "{\n  a =\n  1\n}";
+    assert!(parse_text("bad_indent", bad_indent).is_err());
+
+    // Bracket dedent to column 0 or left of enclosing aligned block must fail (Flick rule).
+    assert!(parse_text("bad_bracket_col0", "{\n  xs = [\n1,\n2\n  ]\n}").is_err());
+    assert!(parse_text("bad_bracket_left", "{\n    xs = [\n  1,\n  2\n    ]\n}").is_err());
+    // Dedented closing bracket remains valid.
+    assert_eq!(
+        parse_text("dedent_close", "{\n  xs = [\n    1,\n    2,\n]\n}"),
+        Ok(mk_record([("xs", mk_list([Value::Int(1), Value::Int(2)]))])),
+    );
+
+    // Duplicate record field must fail.
+    assert!(parse_text("dup", "{ a = 1; a = 2 }").is_err());
+
+    // Reserved Flick keywords rejected as record fields.
+    assert!(parse_text("kw_type", "{ type = 1 }").is_err());
+    assert!(parse_text("kw_from", "{ from = \"a\" }").is_err());
+    assert!(parse_text("kw_error", "{ error = false }").is_err());
+    assert!(parse_text("kw_underscore", "{ _ = 1 }").is_err());
+}
+
+#[test]
+fn tabs_rejected_outside_strings_and_comments() {
+    assert!(parse_text("tab", "{\n\ta = 1\n}").is_err());
+    // Tabs inside strings and comments remain legal.
+    assert_eq!(
+        parse_text("tab_ok", "//\tcomment\n\"a\tb\""),
+        Ok(Value::string("a\tb")),
+    );
+}
+
+#[test]
+fn flick_numbers_strings_and_single_tuples() {
+    assert_eq!(parse_text("hex", "0xFF_FF"), Ok(Value::Int(0xFFFF)));
+    assert_eq!(parse_text("oct", "0o17"), Ok(Value::Int(15)));
+    assert_eq!(
+        parse_text("bin", "0b1010_0101"),
+        Ok(Value::Int(0b1010_0101))
+    );
+    assert_eq!(parse_text("i8", "-128i8"), Ok(Value::Int(-128)));
+    assert_eq!(parse_text("u8", "255u8"), Ok(Value::Int(255)));
+    assert_eq!(parse_text("f32", "1.5f32"), Ok(Value::floating(1.5)));
+    assert_eq!(parse_text("hex_f32", "0x1f32"), Ok(Value::Int(0x1f32)));
+    assert_eq!(
+        parse_text("min_i128", "-170141183460469231731687303715884105728"),
+        Ok(Value::Int(i128::MIN)),
+    );
+    assert_eq!(
+        parse_text("big", "-0x100000000000000000000000000000000n"),
+        Ok(Value::BigInt(
+            BigInt::parse("-340282366920938463463374607431768211456").expect("valid")
+        )),
+    );
+
+    // 1-tuples match real Flick syntax `(1,)`.
+    let single = parse_text("one_tuple", "(1,)").expect("1-tuple");
+    assert_eq!(single, mk_tuple([Value::Int(1)]));
+    assert_eq!(render_text(&single), "(1,)");
+    assert_eq!(pretty_text(&single), "(1,)");
+
+    assert!(parse_text("bad_dot1", ".5").is_err());
+    assert!(parse_text("bad_dot2", "5.").is_err());
+    assert!(parse_text("bad_oct", "010").is_err());
+    assert!(parse_text("bad_u8_hi", "256u8").is_err());
+    assert!(parse_text("bad_u8_neg", "-1u8").is_err());
+
+    // Strings: raw, multiline dedent, escapes.
+    assert_eq!(
+        parse_text("raw", "r#\"say \"hi\"\"#"),
+        Ok(Value::string("say \"hi\"")),
+    );
+    let multi = "\"\"\"\n    first\n      second\n\n    \\u{20}third\n    \"\"\"";
+    assert_eq!(
+        parse_text("multi", multi),
+        Ok(Value::string("first\n  second\n\n third")),
+    );
+    assert!(parse_text("interp", r#""hi \{name}""#).is_err());
+    assert!(parse_text("null_digit", r#""\05""#).is_err());
+}
+
+#[test]
+fn streaming_parser_and_fixture_round_trip() {
+    let mut parser = Parser::new("stream", "1 (2, 3)");
+    assert_eq!(parser.parse_value(), Ok(Value::Int(1)));
+    assert_eq!(
+        parser.parse_value(),
+        Ok(mk_tuple([Value::Int(2), Value::Int(3)])),
+    );
+    assert_eq!(parser.remaining(), "");
+
+    let fixture = include_str!("../fixtures/example.fln");
+    let ast = parse_text("example.fln", fixture).expect("example.fln parses");
+    assert_eq!(parse_text("rendered", &render_text(&ast)), Ok(ast.clone()));
+    assert_eq!(parse_text("pretty", &pretty_text(&ast)), Ok(ast));
+}
+
+#[test]
+fn float_finiteness_strict_rendering_and_ordering() {
+    let neg_zero = Float::new(-0.0);
+    let pos_zero = Float::new(0.0);
+    assert_eq!(neg_zero, pos_zero);
+
+    let nan1 = Float::new(f64::NAN);
+    let nan2 = Float::new(f64::from_bits(0x7ff8_0000_0000_0001));
+    assert_eq!(nan1, nan2);
+    assert!(nan1 > Float::new(f64::INFINITY));
+
+    assert!(Float::try_new(1.5).is_ok());
+    assert!(Float::try_new(f64::NAN).is_err());
+    assert!(Float::try_new(f64::INFINITY).is_err());
+    assert!(Float::try_new(f64::NEG_INFINITY).is_err());
+
+    assert_eq!(
+        try_render_text(&Value::floating(f64::NAN), RenderMode::Fln),
+        Err(RenderError::NonFiniteFloat),
+    );
+    assert_eq!(
+        try_pretty_text(
+            &Value::Int(i128::MAX),
+            LayoutOptions::flick(),
+            RenderMode::StrictFlick,
+        ),
+        Err(RenderError::IntOutOfFlickRange(i128::MAX)),
+    );
+    assert_eq!(
+        try_render_text(&Value::Int(i128::from(u64::MAX)), RenderMode::StrictFlick),
+        Ok(u64::MAX.to_string()),
+    );
+    assert_eq!(
+        try_render_text(&Value::Int(i128::from(i64::MIN)), RenderMode::StrictFlick),
+        Ok(i64::MIN.to_string()),
+    );
+
+    assert!(BigInt::from(-10_i32) < BigInt::from(-2_i32));
+    assert!(BigInt::from(2_i32) < BigInt::from(10_i32));
+}
+
+#[test]
+fn pretty_formatting_hugs_trailing_braces_and_supports_headers() {
+    let input = r#"App.Config { host = "localhost"; port = 8080; tags = ["alpha", "beta", "gamma", "delta"] }"#;
+    let ast = parse_text("snap.fln", input).expect("valid");
+    let opts = LayoutOptions {
+        page_width: PageWidth::AvailablePerLine {
+            line_width: 40,
+            ribbon_fraction: 1.0,
+        },
+    };
+    let expected = "\
+App.Config {
+  host = \"localhost\"
+  port = 8080
+  tags = [
+    \"alpha\",
+    \"beta\",
+    \"gamma\",
+    \"delta\",
+  ]
+}";
+    assert_eq!(pretty_text_with_options(&ast, opts), expected);
+    assert_eq!(parse_text("reparse_snap", expected), Ok(ast.clone()));
+
+    // Header comments and Flick 100-column preset.
+    assert_eq!(
+        LayoutOptions::flick().page_width,
+        PageWidth::AvailablePerLine {
+            line_width: FLICK_LINE_WIDTH,
+            ribbon_fraction: 1.0,
+        }
+    );
+    let with_hdr = pretty_with_header(
+        &ast,
+        &["Written by `flick install`.", ""],
+        LayoutOptions::flick(),
+    );
+    assert!(with_hdr.starts_with("// Written by `flick install`.\n//\nApp.Config {"));
+    assert_eq!(parse_text("with_hdr", &with_hdr), Ok(ast));
+
+    // Lazy indentation omits trailing spaces on blank lines.
+    let doc = Doc::nest(
+        4,
+        Doc::concat(vec![
+            Doc::text("a"),
+            Doc::hard_line(),
+            Doc::hard_line(),
+            Doc::text("b"),
+        ]),
+    );
+    assert_eq!(doc.render(LayoutOptions::default()), "a\n\n    b");
+}
+
+#[test]
+fn spanned_ast_preserves_spans_suffixes_and_field_order() {
+    let src = "App.Cfg { z = 42i8; a = 1.5f32 }";
+    let spanned = parse_spanned("cfg.fln", src).expect("valid spanned");
+    assert_eq!(&src[spanned.span.range()], src);
+    assert_eq!(render_spanned_text(&spanned), src);
+    assert_eq!(pretty_spanned_text(&spanned), src);
+
+    let SpannedValueKind::Constructor(con) = &spanned.kind else {
+        panic!("expected constructor");
+    };
+    assert_eq!(&src[con.path[0].span().range()], "App");
+    assert_eq!(&src[con.name.span().range()], "Cfg");
+    let SpannedValueKind::Record(fields) = &con.args[0].kind else {
+        panic!("expected record");
+    };
+    assert_eq!(fields[0].name.get_ref(), "z");
+    assert_eq!(&src[fields[0].name.span().range()], "z");
+    assert_eq!(&src[fields[0].span.range()], "z = 42i8");
+    assert_eq!(
+        fields[0].value.kind,
+        SpannedValueKind::Int {
+            value: 42,
+            suffix: Some(NumSuffix::Int8),
+        }
+    );
+    assert_eq!(fields[1].name.get_ref(), "a");
+    assert_eq!(
+        fields[1].value.kind,
+        SpannedValueKind::Float {
+            value: Float::new(1.5),
+            suffix: Some(NumSuffix::Float32),
+        }
+    );
+}
+
+#[test]
+fn parse_spanned_recover_collects_multiple_errors_and_partial_tree() {
+    let src = "{\n  ok = 1\n  type = 2\n  dup = 3\n  dup = 4\n  bad = 010\n  tail = \"hi\"\n}";
+    let out = parse_spanned_recover("broken.fln", src);
+    assert!(
+        out.errors.len() >= 3,
+        "expected lex + keyword + duplicate errors, got: {:?}",
+        out.errors
+    );
+    assert!(
+        out.errors
+            .iter()
+            .any(|e| &src[e.span().range()] == "type" && e.span() != Span::default()),
+        "keyword error span: {:?}",
+        out.errors
+    );
+    assert!(
+        out.errors.iter().any(|e| &src[e.span().range()] == "010"),
+        "leading zero error span: {:?}",
+        out.errors
+    );
+    let partial = out.value.expect("partial record recovered");
+    let SpannedValueKind::Record(fields) = partial.kind else {
+        panic!("expected partial record");
+    };
+    let names: Vec<&str> = fields.iter().map(|f| f.name.get_ref().as_str()).collect();
+    assert!(names.contains(&"ok"));
+    assert!(names.contains(&"dup"));
+    assert!(names.contains(&"tail"));
+}
