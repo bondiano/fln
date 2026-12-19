@@ -24,7 +24,61 @@ use crate::span::{Span, Spanned};
 use crate::spanned::{SpannedConstructor, SpannedField, SpannedValue, SpannedValueKind};
 use crate::value::Value;
 
-const MAX_DEPTH: u32 = 200;
+/// Configurable resource bounds for parsing `.fln` documents.
+///
+/// Defaults match Flick's standard library (`Fln.default_limits`): nesting
+/// depth `200`, `100_000` AST nodes, `10_000` items per collection, and
+/// `16 MiB` of input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParseLimits {
+    /// Maximum nesting depth of containers, parenthesized expressions, and
+    /// constructor arguments.
+    pub max_depth: u32,
+    /// Maximum total AST nodes constructed while parsing a document.
+    pub max_nodes: usize,
+    /// Maximum items in a single list, tuple, record, or constructor application.
+    pub max_collection_len: usize,
+    /// Maximum input length in UTF-8 bytes.
+    pub max_input_size: usize,
+}
+
+impl ParseLimits {
+    /// Default maximum nesting depth (`200`).
+    pub const DEFAULT_MAX_DEPTH: u32 = 200;
+    /// Default maximum AST node count (`100_000`).
+    pub const DEFAULT_MAX_NODES: usize = 100_000;
+    /// Default maximum items per collection (`10_000`).
+    pub const DEFAULT_MAX_COLLECTION_LEN: usize = 10_000;
+    /// Default maximum input size in bytes (`16 MiB`).
+    pub const DEFAULT_MAX_INPUT_SIZE: usize = 16 * 1024 * 1024;
+
+    /// Returns the default FLN parser resource bounds.
+    pub const fn new() -> Self {
+        Self {
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+            max_nodes: Self::DEFAULT_MAX_NODES,
+            max_collection_len: Self::DEFAULT_MAX_COLLECTION_LEN,
+            max_input_size: Self::DEFAULT_MAX_INPUT_SIZE,
+        }
+    }
+
+    /// Returns limits with no node, collection, or input-size cap while keeping
+    /// the default nesting depth ceiling (`200`) to protect the call stack.
+    pub const fn unlimited() -> Self {
+        Self {
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+            max_nodes: usize::MAX,
+            max_collection_len: usize::MAX,
+            max_input_size: usize::MAX,
+        }
+    }
+}
+
+impl Default for ParseLimits {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Error returned when parsing an FLN document fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,7 +176,22 @@ pub struct ParseOutput {
 /// or comments, reserved Flick keywords used as record fields, duplicate
 /// record fields, out-of-range integers, or trailing tokens.
 pub fn parse_text(source_name: &str, source: &str) -> Result<Value, ParseError> {
-    let mut parser = Parser::new(source_name, source);
+    parse_text_with_limits(source_name, source, ParseLimits::default())
+}
+
+/// Parses a single-expression FLN document into a [`Value`] while enforcing
+/// custom [`ParseLimits`].
+///
+/// # Errors
+///
+/// Returns a [`ParseError`] on syntax errors or when any bound in `limits` is
+/// exceeded.
+pub fn parse_text_with_limits(
+    source_name: &str,
+    source: &str,
+    limits: ParseLimits,
+) -> Result<Value, ParseError> {
+    let mut parser = Parser::with_limits(source_name, source, limits);
     parser.parse_doc()
 }
 
@@ -133,7 +202,21 @@ pub fn parse_text(source_name: &str, source: &str) -> Result<Value, ParseError> 
 ///
 /// Returns the first [`ParseError`] encountered.
 pub fn parse_spanned(source_name: &str, source: &str) -> Result<SpannedValue, ParseError> {
-    let mut parser = Parser::new(source_name, source);
+    parse_spanned_with_limits(source_name, source, ParseLimits::default())
+}
+
+/// Parses a single-expression FLN document into a [`SpannedValue`] while
+/// enforcing custom [`ParseLimits`].
+///
+/// # Errors
+///
+/// Returns the first [`ParseError`] encountered, including limit violations.
+pub fn parse_spanned_with_limits(
+    source_name: &str,
+    source: &str,
+    limits: ParseLimits,
+) -> Result<SpannedValue, ParseError> {
+    let mut parser = Parser::with_limits(source_name, source, limits);
     parser.parse_doc_spanned()
 }
 
@@ -141,7 +224,17 @@ pub fn parse_spanned(source_name: &str, source: &str) -> Result<SpannedValue, Pa
 /// multiple lexical and syntax errors and returning a partial [`SpannedValue`]
 /// whenever possible.
 pub fn parse_spanned_recover(source_name: &str, source: &str) -> ParseOutput {
-    let mut parser = Parser::new(source_name, source);
+    parse_spanned_recover_with_limits(source_name, source, ParseLimits::default())
+}
+
+/// Parses a single-expression FLN document with error recovery while enforcing
+/// custom [`ParseLimits`].
+pub fn parse_spanned_recover_with_limits(
+    source_name: &str,
+    source: &str,
+    limits: ParseLimits,
+) -> ParseOutput {
+    let mut parser = Parser::with_limits(source_name, source, limits);
     parser.parse_doc_spanned_recover()
 }
 
@@ -229,13 +322,26 @@ pub struct Parser<'src> {
     ctx: Vec<Ctx>,
     sep_taken: Option<usize>,
     depth: u32,
+    nodes: usize,
+    limits: ParseLimits,
     recovery: RecoveryMode,
     errors: Vec<ParseError>,
 }
 
 impl<'src> Parser<'src> {
-    /// Creates a new parser positioned at the beginning of `input`.
+    /// Creates a new parser positioned at the beginning of `input` with
+    /// [`ParseLimits::default`].
     pub fn new(source_name: impl Into<String>, input: &'src str) -> Self {
+        Self::with_limits(source_name, input, ParseLimits::default())
+    }
+
+    /// Creates a new parser positioned at the beginning of `input` enforcing
+    /// custom [`ParseLimits`].
+    pub fn with_limits(
+        source_name: impl Into<String>,
+        input: &'src str,
+        limits: ParseLimits,
+    ) -> Self {
         Self {
             source_name: source_name.into(),
             input,
@@ -245,9 +351,16 @@ impl<'src> Parser<'src> {
             ctx: Vec::with_capacity(16),
             sep_taken: None,
             depth: 0,
+            nodes: 0,
+            limits,
             recovery: RecoveryMode::FailFast,
             errors: Vec::new(),
         }
+    }
+
+    /// Returns the active [`ParseLimits`] configured on this parser.
+    pub const fn limits(&self) -> ParseLimits {
+        self.limits
     }
 
     /// Returns the current byte offset within the input.
@@ -295,6 +408,12 @@ impl<'src> Parser<'src> {
     pub fn parse_doc_spanned_recover(&mut self) -> ParseOutput {
         self.recovery = RecoveryMode::Recover;
         self.errors.clear();
+        if let Err(err) = self.check_input_size() {
+            return ParseOutput {
+                value: None,
+                errors: vec![err],
+            };
+        }
         let (toks, lex_errors) = tokenize_recover(&self.source_name, self.input);
         self.toks = toks;
         self.lexed = true;
@@ -336,10 +455,7 @@ impl<'src> Parser<'src> {
     /// Parses a single FLN [`SpannedValue`] from the current token position.
     pub fn parse_value_spanned(&mut self) -> Result<SpannedValue, ParseError> {
         self.ensure_lexed()?;
-        self.enter()?;
-        let res = self.parse_value_inner();
-        self.depth -= 1;
-        res
+        self.parse_value_inner()
     }
 
     fn parse_value_inner(&mut self) -> Result<SpannedValue, ParseError> {
@@ -372,6 +488,7 @@ impl<'src> Parser<'src> {
             TokKind::Number(kind) => {
                 self.pos += 1;
                 let span = Span::new(minus.start, tok.end);
+                self.bump_node(span)?;
                 self.decode_number(tok, kind, true, span)
             }
             _ => Err(self.error_at_span(
@@ -388,12 +505,14 @@ impl<'src> Parser<'src> {
     fn parse_app(&mut self) -> Result<SpannedValue, ParseError> {
         if self.raw().kind == TokKind::Con {
             let head = self.parse_con_path()?;
+            self.bump_node(head.span)?;
             let mut end = head.span.end;
             let mut args = Vec::new();
-            while self.sep().is_none() && self.at_arg_start() {
-                let arg = self.parse_atom()?;
-                end = arg.span.end;
-                args.push(arg);
+            if self.sep().is_none() && self.at_arg_start() {
+                self.enter(head.span)?;
+                let res = self.parse_con_args(&mut args, &mut end);
+                self.depth -= 1;
+                res?;
             }
             return Ok(SpannedValue::new(
                 SpannedValueKind::Constructor(SpannedConstructor {
@@ -405,6 +524,22 @@ impl<'src> Parser<'src> {
             ));
         }
         self.parse_atom()
+    }
+
+    fn parse_con_args(
+        &mut self,
+        args: &mut Vec<SpannedValue>,
+        end: &mut usize,
+    ) -> Result<(), ParseError> {
+        while self.sep().is_none() && self.at_arg_start() {
+            if args.len() >= self.limits.max_collection_len {
+                return Err(self.collection_limit_error(self.raw().span(), "constructor argument"));
+            }
+            let arg = self.parse_atom()?;
+            *end = arg.span.end;
+            args.push(arg);
+        }
+        Ok(())
     }
 
     fn parse_con_path(&mut self) -> Result<ParsedConPath, ParseError> {
@@ -447,28 +582,29 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_atom(&mut self) -> Result<SpannedValue, ParseError> {
-        self.enter()?;
-        let res = self.parse_atom_inner();
-        self.depth -= 1;
-        res
+        self.parse_atom_inner()
     }
 
     fn parse_atom_inner(&mut self) -> Result<SpannedValue, ParseError> {
         let tok = self.raw();
         match tok.kind {
             TokKind::True => {
+                self.bump_node(tok.span())?;
                 self.pos += 1;
                 Ok(SpannedValue::new(SpannedValueKind::Bool(true), tok.span()))
             }
             TokKind::False => {
+                self.bump_node(tok.span())?;
                 self.pos += 1;
                 Ok(SpannedValue::new(SpannedValueKind::Bool(false), tok.span()))
             }
             TokKind::Number(kind) => {
+                self.bump_node(tok.span())?;
                 self.pos += 1;
                 self.decode_number(tok, kind, false, tok.span())
             }
             TokKind::String => {
+                self.bump_node(tok.span())?;
                 self.pos += 1;
                 Ok(SpannedValue::new(
                     SpannedValueKind::String(decode_string(self.tok_text(tok))),
@@ -477,6 +613,7 @@ impl<'src> Parser<'src> {
             }
             TokKind::Con => {
                 let head = self.parse_con_path()?;
+                self.bump_node(head.span)?;
                 Ok(SpannedValue::new(
                     SpannedValueKind::Constructor(SpannedConstructor {
                         path: head.path,
@@ -507,29 +644,57 @@ impl<'src> Parser<'src> {
         self.pos += 1;
         if self.raw().kind == TokKind::RParen {
             let close = self.raw();
+            let span = Span::new(opener.start, close.end);
+            self.bump_node(span)?;
             self.pos += 1;
-            return Ok(SpannedValue::new(
-                SpannedValueKind::Unit,
-                Span::new(opener.start, close.end),
-            ));
+            return Ok(SpannedValue::new(SpannedValueKind::Unit, span));
         }
+        self.enter(opener.span())?;
         self.ctx.push(Ctx::Bracket);
         let result = self.parse_paren_contents(opener);
         self.ctx.pop();
+        self.depth -= 1;
         result
     }
 
     fn parse_paren_contents(&mut self, opener: Tok) -> Result<SpannedValue, ParseError> {
         let first = self.parse_value_spanned()?;
         if self.raw().kind == TokKind::Comma {
+            self.bump_node(opener.span())?;
+            if self.limits.max_collection_len == 0 {
+                let err = self.collection_limit_error(first.span, "tuple");
+                if self.recovery == RecoveryMode::Recover {
+                    self.errors.push(err);
+                    self.skip_to_closer(TokKind::RParen);
+                    let end = self.expect_closer(TokKind::RParen, ")")?;
+                    return Ok(SpannedValue::new(
+                        SpannedValueKind::Tuple(Vec::new()),
+                        Span::new(opener.start, end),
+                    ));
+                }
+                return Err(err);
+            }
             self.pos += 1;
             let mut items = vec![first];
             if self.raw().kind != TokKind::RParen {
                 loop {
+                    if items.len() >= self.limits.max_collection_len {
+                        let err = self.collection_limit_error(self.raw().span(), "tuple");
+                        if self.recovery == RecoveryMode::Recover {
+                            self.errors.push(err);
+                            self.skip_to_closer(TokKind::RParen);
+                            break;
+                        }
+                        return Err(err);
+                    }
                     match self.parse_value_spanned() {
                         Ok(item) => items.push(item),
                         Err(err) if self.recovery == RecoveryMode::Recover => {
                             self.errors.push(err);
+                            if self.nodes >= self.limits.max_nodes {
+                                self.skip_to_closer(TokKind::RParen);
+                                break;
+                            }
                             self.skip_to_delim(TokKind::Comma, TokKind::RParen);
                             if self.raw().kind == TokKind::RParen || self.raw().kind == TokKind::Eof
                             {
@@ -561,10 +726,13 @@ impl<'src> Parser<'src> {
 
     fn parse_list(&mut self) -> Result<SpannedValue, ParseError> {
         let opener = self.raw();
+        self.bump_node(opener.span())?;
         self.pos += 1;
+        self.enter(opener.span())?;
         self.ctx.push(Ctx::Bracket);
         let result = self.parse_list_contents(opener);
         self.ctx.pop();
+        self.depth -= 1;
         result
     }
 
@@ -586,10 +754,23 @@ impl<'src> Parser<'src> {
                 }
                 return Err(err);
             }
+            if items.len() >= self.limits.max_collection_len {
+                let err = self.collection_limit_error(self.raw().span(), "list");
+                if self.recovery == RecoveryMode::Recover {
+                    self.errors.push(err);
+                    self.skip_to_closer(TokKind::RBracket);
+                    break;
+                }
+                return Err(err);
+            }
             match self.parse_value_spanned() {
                 Ok(item) => items.push(item),
                 Err(err) if self.recovery == RecoveryMode::Recover => {
                     self.errors.push(err);
+                    if self.nodes >= self.limits.max_nodes {
+                        self.skip_to_closer(TokKind::RBracket);
+                        break;
+                    }
                     self.skip_to_delim(TokKind::Comma, TokKind::RBracket);
                     if self.raw().kind == TokKind::RBracket || self.raw().kind == TokKind::Eof {
                         break;
@@ -626,6 +807,7 @@ impl<'src> Parser<'src> {
 
     fn parse_record(&mut self) -> Result<SpannedValue, ParseError> {
         let opener = self.raw();
+        self.bump_node(opener.span())?;
         self.pos += 1;
         if self.raw().kind == TokKind::RBrace {
             let close = self.raw();
@@ -635,10 +817,12 @@ impl<'src> Parser<'src> {
                 Span::new(opener.start, close.end),
             ));
         }
+        self.enter(opener.span())?;
         let col = self.raw().col;
         self.ctx.push(Ctx::Aligned { col });
         let result = self.parse_record_contents();
         self.ctx.pop();
+        self.depth -= 1;
         let fields = result?;
         let end = self.expect_closer(TokKind::RBrace, "}")?;
         Ok(SpannedValue::new(
@@ -648,10 +832,6 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_record_contents(&mut self) -> Result<Vec<SpannedField>, ParseError> {
-        /// Records with at most this many fields check duplicates linearly to
-        /// avoid allocating a `HashSet` per record.
-        const LINEAR_DUPLICATE_LIMIT: usize = 12;
-
         let mut fields: Vec<SpannedField> = Vec::new();
         let mut seen: Option<HashSet<&'src str>> = None;
         let mut first = true;
@@ -696,34 +876,18 @@ impl<'src> Parser<'src> {
             if self.raw().kind == TokKind::RBrace || self.raw().kind == TokKind::Eof {
                 break;
             }
+            if fields.len() >= self.limits.max_collection_len {
+                let err = self.collection_limit_error(self.raw().span(), "record");
+                if self.recovery == RecoveryMode::Recover {
+                    self.errors.push(err);
+                    self.skip_to_closer(TokKind::RBrace);
+                    break;
+                }
+                return Err(err);
+            }
             match self.parse_record_field() {
                 Ok(field) => {
-                    let name_span = field.name.span();
-                    let name_slice = &self.input[name_span.start..name_span.end];
-                    let is_unique = if let Some(set) = &mut seen {
-                        set.insert(name_slice)
-                    } else if fields.iter().any(|f| f.name.get_ref() == name_slice) {
-                        false
-                    } else {
-                        if fields.len() >= LINEAR_DUPLICATE_LIMIT {
-                            let mut set = HashSet::with_capacity(fields.len() * 2);
-                            for existing in &fields {
-                                let sp = existing.name.span();
-                                set.insert(&self.input[sp.start..sp.end]);
-                            }
-                            set.insert(name_slice);
-                            seen = Some(set);
-                        }
-                        true
-                    };
-                    if is_unique {
-                        fields.push(field);
-                    } else {
-                        let err = self.error_at_span(
-                            field.name.span(),
-                            format!("duplicate record field `{}`", field.name.get_ref()),
-                            vec!["unique field name".to_owned()],
-                        );
+                    if let Err(err) = self.push_unique_field(&mut fields, &mut seen, field) {
                         if self.recovery == RecoveryMode::Recover {
                             self.errors.push(err);
                         } else {
@@ -733,12 +897,56 @@ impl<'src> Parser<'src> {
                 }
                 Err(err) if self.recovery == RecoveryMode::Recover => {
                     self.errors.push(err);
+                    if self.nodes >= self.limits.max_nodes {
+                        self.skip_to_closer(TokKind::RBrace);
+                        break;
+                    }
                     self.skip_record_entry();
                 }
                 Err(err) => return Err(err),
             }
         }
         Ok(fields)
+    }
+
+    fn push_unique_field(
+        &self,
+        fields: &mut Vec<SpannedField>,
+        seen: &mut Option<HashSet<&'src str>>,
+        field: SpannedField,
+    ) -> Result<(), ParseError> {
+        /// Records with at most this many fields check duplicates linearly to
+        /// avoid allocating a `HashSet` per record.
+        const LINEAR_DUPLICATE_LIMIT: usize = 12;
+
+        let name_span = field.name.span();
+        let name_slice = &self.input[name_span.start..name_span.end];
+        let is_unique = if let Some(set) = seen {
+            set.insert(name_slice)
+        } else if fields.iter().any(|f| f.name.get_ref() == name_slice) {
+            false
+        } else {
+            if fields.len() >= LINEAR_DUPLICATE_LIMIT {
+                let mut set = HashSet::with_capacity(fields.len() * 2);
+                for existing in fields.iter() {
+                    let sp = existing.name.span();
+                    set.insert(&self.input[sp.start..sp.end]);
+                }
+                set.insert(name_slice);
+                *seen = Some(set);
+            }
+            true
+        };
+        if is_unique {
+            fields.push(field);
+            Ok(())
+        } else {
+            Err(self.error_at_span(
+                field.name.span(),
+                format!("duplicate record field `{}`", field.name.get_ref()),
+                vec!["unique field name".to_owned()],
+            ))
+        }
     }
 
     fn parse_record_field(&mut self) -> Result<SpannedField, ParseError> {
@@ -804,6 +1012,27 @@ impl<'src> Parser<'src> {
         let value = value?;
         let span = Span::new(name.span().start, value.span.end);
         Ok(SpannedField { name, value, span })
+    }
+
+    fn skip_to_closer(&mut self, close: TokKind) {
+        let mut depth = 0_usize;
+        while self.raw().kind != TokKind::Eof {
+            let kind = self.raw().kind;
+            if depth == 0 && kind == close {
+                break;
+            }
+            match kind {
+                TokKind::LParen | TokKind::LBracket | TokKind::LBrace => depth += 1,
+                TokKind::RParen | TokKind::RBracket | TokKind::RBrace => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+            self.pos += 1;
+        }
     }
 
     fn skip_to_delim(&mut self, sep: TokKind, close: TokKind) {
@@ -1007,11 +1236,29 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn enter(&mut self) -> Result<(), ParseError> {
-        if self.depth >= MAX_DEPTH {
+    fn check_input_size(&self) -> Result<(), ParseError> {
+        if self.input.len() > self.limits.max_input_size {
             return Err(self.error_at_span(
-                self.raw().span(),
-                "maximum nesting depth exceeded",
+                Span::new(0, 0),
+                format!(
+                    "input size ({} bytes) exceeds limit of {} bytes",
+                    self.input.len(),
+                    self.limits.max_input_size
+                ),
+                Vec::new(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self, span: Span) -> Result<(), ParseError> {
+        if self.depth >= self.limits.max_depth {
+            return Err(self.error_at_span(
+                span,
+                format!(
+                    "maximum nesting depth exceeded (limit: {})",
+                    self.limits.max_depth
+                ),
                 Vec::new(),
             ));
         }
@@ -1020,8 +1267,33 @@ impl<'src> Parser<'src> {
     }
 
     #[inline]
+    fn bump_node(&mut self, span: Span) -> Result<(), ParseError> {
+        if self.nodes >= self.limits.max_nodes {
+            return Err(self.error_at_span(
+                span,
+                format!("AST node count exceeds limit of {}", self.limits.max_nodes),
+                Vec::new(),
+            ));
+        }
+        self.nodes += 1;
+        Ok(())
+    }
+
+    fn collection_limit_error(&self, span: Span, kind: &str) -> ParseError {
+        self.error_at_span(
+            span,
+            format!(
+                "{kind} length exceeds limit of {}",
+                self.limits.max_collection_len
+            ),
+            Vec::new(),
+        )
+    }
+
+    #[inline]
     fn ensure_lexed(&mut self) -> Result<(), ParseError> {
         if !self.lexed {
+            self.check_input_size()?;
             let (toks, errors) = tokenize_recover(&self.source_name, self.input);
             if let Some(first) = errors.into_iter().next() {
                 return Err(first);

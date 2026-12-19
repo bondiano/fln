@@ -54,8 +54,9 @@ use std::error::Error as StdError;
 use std::fmt;
 
 use fln_ast::{
-    LayoutOptions, RenderMode, Span, SpannedValue, Value, parse_spanned, parse_text,
-    try_pretty_text, try_render_text,
+    LayoutOptions, ParseLimits, RenderMode, Span, SpannedValue, Value, parse_spanned,
+    parse_spanned_with_limits, parse_text, parse_text_with_limits, try_pretty_text,
+    try_render_text,
 };
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as DeError};
@@ -250,9 +251,30 @@ pub fn from_str<T: DeserializeOwned>(source_name: &str, source: &str) -> Result<
     from_value(&ast).map_err(Error::from)
 }
 
+/// Parses FLN text under custom [`ParseLimits`] and deserializes it into `T` via `serde`.
+pub fn from_str_with_limits<T: DeserializeOwned>(
+    source_name: &str,
+    source: &str,
+    limits: ParseLimits,
+) -> Result<T, Error> {
+    let ast = parse_text_with_limits(source_name, source, limits)?;
+    from_value(&ast).map_err(Error::from)
+}
+
 /// Parses FLN text into a [`SpannedValue`] and deserializes it into `T` via `serde`,
 /// populating [`Spanned<U>`](crate::Spanned) fields/keys and attaching source [`Span`]s to errors.
 pub fn from_spanned_str<T: DeserializeOwned>(source_name: &str, source: &str) -> Result<T, Error> {
     let ast = parse_spanned(source_name, source)?;
+    from_spanned_value(&ast).map_err(Error::from)
+}
+
+/// Parses FLN text into a [`SpannedValue`] under custom [`ParseLimits`] and
+/// deserializes it into `T` via `serde`.
+pub fn from_spanned_str_with_limits<T: DeserializeOwned>(
+    source_name: &str,
+    source: &str,
+    limits: ParseLimits,
+) -> Result<T, Error> {
+    let ast = parse_spanned_with_limits(source_name, source, limits)?;
     from_spanned_value(&ast).map_err(Error::from)
 }

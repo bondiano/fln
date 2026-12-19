@@ -54,7 +54,10 @@ use std::hash::{BuildHasher, Hash};
 
 #[cfg(feature = "chrono")]
 use chrono::{DateTime, Utc};
-use fln_ast::{BigInt, Constructor, FlnRecord, Float, Value, parse_text, pretty_text, render_text};
+use fln_ast::{
+    BigInt, Constructor, FlnRecord, Float, ParseLimits, Value, parse_text, parse_text_with_limits,
+    pretty_text, render_text,
+};
 #[cfg(feature = "uuid")]
 use uuid::Uuid;
 
@@ -78,6 +81,22 @@ pub fn encode_pretty<T: ToFln + ?Sized>(value: &T) -> String {
 /// document, or [`Error::Decode`] if `T::parse_fln` rejects the parsed AST.
 pub fn decode_text<T: FromFln>(source_name: &str, source: &str) -> Result<T, Error> {
     let ast = parse_text(source_name, source)?;
+    let decoded = from_fln(&ast)?;
+    Ok(decoded)
+}
+
+/// Parses an FLN document under custom [`ParseLimits`] and decodes it using [`FromFln`].
+///
+/// # Errors
+///
+/// Returns [`Error::Parse`] on syntax or limit errors, or [`Error::Decode`] if
+/// `T::parse_fln` rejects the parsed AST.
+pub fn decode_text_with_limits<T: FromFln>(
+    source_name: &str,
+    source: &str,
+    limits: ParseLimits,
+) -> Result<T, Error> {
+    let ast = parse_text_with_limits(source_name, source, limits)?;
     let decoded = from_fln(&ast)?;
     Ok(decoded)
 }

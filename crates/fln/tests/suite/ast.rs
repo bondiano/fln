@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 
 use fln::literals::{NumSuffix, is_valid_con, is_valid_record_field};
 use fln::{
-    BigInt, Doc, FLICK_LINE_WIDTH, Float, LayoutOptions, PageWidth, Parser, RenderError,
-    RenderMode, Span, Spanned, SpannedField, SpannedValue, SpannedValueKind, Value, mk_list,
-    mk_record, mk_tuple, parse_spanned, parse_spanned_recover, parse_text, pretty_spanned_text,
+    BigInt, Doc, FLICK_LINE_WIDTH, Float, LayoutOptions, PageWidth, ParseLimits, Parser,
+    RenderError, RenderMode, Span, Spanned, SpannedField, SpannedValue, SpannedValueKind, Value,
+    decode_spanned_with_limits, decode_text_with_limits, mk_list, mk_record, mk_tuple,
+    parse_spanned, parse_spanned_recover, parse_spanned_recover_with_limits,
+    parse_spanned_with_limits, parse_text, parse_text_with_limits, pretty_spanned_text,
     pretty_text, pretty_text_with_options, pretty_with_header, render_spanned_text, render_text,
     try_pretty_spanned_text, try_pretty_text, try_render_spanned_text, try_render_text,
 };
@@ -615,4 +617,84 @@ fn parse_spanned_recover_collects_multiple_errors_and_partial_tree() {
     assert!(names.contains(&"ok"));
     assert!(names.contains(&"dup"));
     assert!(names.contains(&"tail"));
+}
+
+#[test]
+fn parse_limits_enforce_size_depth_nodes_and_collection_len() {
+    let defaults = ParseLimits::default();
+    assert_eq!(defaults.max_depth, 200);
+    assert_eq!(defaults.max_nodes, 100_000);
+    assert_eq!(defaults.max_collection_len, 10_000);
+    assert_eq!(defaults.max_input_size, 16 * 1024 * 1024);
+
+    // Input size limit.
+    let small_input = ParseLimits {
+        max_input_size: 4,
+        ..ParseLimits::default()
+    };
+    assert_eq!(
+        parse_text_with_limits("ok", "1234", small_input),
+        Ok(Value::Int(1234))
+    );
+    let err = parse_text_with_limits("big", "12345", small_input).expect_err("input too large");
+    assert!(err.message().contains("input size"), "got: {err}");
+    let rec_out = parse_spanned_recover_with_limits("big", "12345", small_input);
+    assert!(rec_out.value.is_none());
+    assert_eq!(rec_out.errors.len(), 1);
+
+    // Nesting depth limit.
+    let shallow = ParseLimits {
+        max_depth: 1,
+        ..ParseLimits::default()
+    };
+    assert!(parse_text_with_limits("ok_list", "[1, 2]", shallow).is_ok());
+    assert!(parse_text_with_limits("ok_rec", "{ a = 1 }", shallow).is_ok());
+    assert!(parse_text_with_limits("ok_con", "Some 1", shallow).is_ok());
+    for deep in ["[[1]]", "{ a = { b = 1 } }", "((1))", "Some (Ok 1)"] {
+        let err = parse_text_with_limits("deep", deep, shallow).expect_err("depth exceeded");
+        assert!(
+            err.message().contains("maximum nesting depth"),
+            "input {deep}: {err}"
+        );
+    }
+
+    // Node budget limit: `[1, 2]` has 3 nodes (List, 1, 2).
+    let three_nodes = ParseLimits {
+        max_nodes: 3,
+        ..ParseLimits::default()
+    };
+    assert!(parse_spanned_with_limits("ok3", "[1, 2]", three_nodes).is_ok());
+    let err = parse_text_with_limits("too_many", "[1, 2, 3]", three_nodes).expect_err("node cap");
+    assert!(err.message().contains("node count"), "got: {err}");
+    let rec_nodes = parse_spanned_recover_with_limits("rec_nodes", "[1, 2, 3, 4, 5]", three_nodes);
+    assert_eq!(rec_nodes.errors.len(), 1, "should stop at first node limit");
+
+    // Collection length limit (list, tuple, record, constructor args).
+    let len2 = ParseLimits {
+        max_collection_len: 2,
+        ..ParseLimits::default()
+    };
+    assert!(parse_text_with_limits("ok_l", "[1, 2]", len2).is_ok());
+    assert!(parse_text_with_limits("ok_t", "(1, 2)", len2).is_ok());
+    assert!(parse_text_with_limits("ok_r", "{ a = 1; b = 2 }", len2).is_ok());
+    assert!(parse_text_with_limits("ok_c", "Con 1 2", len2).is_ok());
+    for over in [
+        "[1, 2, 3]",
+        "(1, 2, 3)",
+        "{ a = 1; b = 2; c = 3 }",
+        "Con 1 2 3",
+    ] {
+        let err = parse_text_with_limits("over", over, len2).expect_err("collection cap");
+        assert!(
+            err.message().contains("length exceeds"),
+            "input {over}: {err}"
+        );
+    }
+    let rec_len = parse_spanned_recover_with_limits("rec_len", "[1, 2, 3, 4, 5]", len2);
+    assert_eq!(rec_len.errors.len(), 1);
+
+    // Typed decode wrappers forward limits.
+    assert!(decode_text_with_limits::<Vec<i64>>("ok", "[1, 2]", len2).is_ok());
+    assert!(decode_text_with_limits::<Vec<i64>>("err", "[1, 2, 3]", len2).is_err());
+    assert!(decode_spanned_with_limits::<Vec<i64>>("err", "[1, 2, 3]", len2).is_err());
 }

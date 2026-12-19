@@ -17,7 +17,9 @@ pub use serde_impl::{BIGINT_NEWTYPE, SPANNED_END, SPANNED_NAME, SPANNED_START, S
 pub use bigint::{BigInt, BigIntError};
 pub use float::{Float, NonFiniteFloatError};
 pub use parser::{
-    ParseError, ParseOutput, Parser, parse_spanned, parse_spanned_recover, parse_text,
+    ParseError, ParseLimits, ParseOutput, Parser, parse_spanned, parse_spanned_recover,
+    parse_spanned_recover_with_limits, parse_spanned_with_limits, parse_text,
+    parse_text_with_limits,
 };
 pub use printer::{
     DEFAULT_LINE_WIDTH, Doc, FLICK_LINE_WIDTH, LayoutOptions, PageWidth, RenderError, RenderMode,
@@ -41,6 +43,7 @@ const _: () = {
     assert_send_sync::<NonFiniteFloatError>();
     assert_send_sync::<PageWidth>();
     assert_send_sync::<ParseError>();
+    assert_send_sync::<ParseLimits>();
     assert_send_sync::<ParseOutput>();
     assert_send_sync::<RenderError>();
     assert_send_sync::<RenderMode>();

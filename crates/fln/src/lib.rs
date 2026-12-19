@@ -117,30 +117,32 @@ pub mod qq {
 }
 
 pub use codec::{
-    FromF64, FromFln, RecordDecoder, ToFln, arg_get, decode_text, encode_pretty, encode_text,
-    field_get, field_get_opt, field_get_with, from_fln, list_get, tuple_get, unexpected,
-    with_any_constructor, with_bigint, with_bool, with_constructor, with_float, with_fractional,
-    with_int, with_integral, with_list, with_qualified_constructor, with_record, with_record_exact,
-    with_string, with_tuple, with_unit,
+    FromF64, FromFln, RecordDecoder, ToFln, arg_get, decode_text, decode_text_with_limits,
+    encode_pretty, encode_text, field_get, field_get_opt, field_get_with, from_fln, list_get,
+    tuple_get, unexpected, with_any_constructor, with_bigint, with_bool, with_constructor,
+    with_float, with_fractional, with_int, with_integral, with_list, with_qualified_constructor,
+    with_record, with_record_exact, with_string, with_tuple, with_unit,
 };
 pub use error::{DecodeError, DecodeErrors, DecodeResult, Error, PathSegment, alt};
 pub use fln_ast::{
     BigInt, BigIntError, Constructor, DEFAULT_LINE_WIDTH, Doc, FLICK_LINE_WIDTH, FlnList,
     FlnRecord, FlnTuple, Float, LayoutOptions, NonFiniteFloatError, PageWidth, ParseError,
-    ParseOutput, Parser, RenderError, RenderMode, Span, Spanned, SpannedConstructor, SpannedField,
-    SpannedValue, SpannedValueKind, Value, mk_list, mk_record, mk_tuple, parse_spanned,
-    parse_spanned_recover, parse_text, pretty_spanned_text, pretty_spanned_text_with_options,
-    pretty_spanned_value, pretty_text, pretty_text_with_options, pretty_value, pretty_with_header,
-    render_spanned_text, render_text, try_pretty_spanned_text, try_pretty_text,
-    try_render_spanned_text, try_render_text, validate_renderable, validate_spanned_renderable,
+    ParseLimits, ParseOutput, Parser, RenderError, RenderMode, Span, Spanned, SpannedConstructor,
+    SpannedField, SpannedValue, SpannedValueKind, Value, mk_list, mk_record, mk_tuple,
+    parse_spanned, parse_spanned_recover, parse_spanned_recover_with_limits,
+    parse_spanned_with_limits, parse_text, parse_text_with_limits, pretty_spanned_text,
+    pretty_spanned_text_with_options, pretty_spanned_value, pretty_text, pretty_text_with_options,
+    pretty_value, pretty_with_header, render_spanned_text, render_text, try_pretty_spanned_text,
+    try_pretty_text, try_render_spanned_text, try_render_text, validate_renderable,
+    validate_spanned_renderable,
 };
 #[cfg(feature = "macros")]
 pub use fln_macros::{FromFln, FromSpannedFln, ToFln};
 pub use spanned_codec::{
-    FromSpannedFln, SpannedRecordDecoder, decode_spanned, from_spanned_fln, from_unspanned,
-    spanned_arg_get, with_spanned_any_constructor, with_spanned_constructor, with_spanned_list,
-    with_spanned_qualified_constructor, with_spanned_record, with_spanned_record_exact,
-    with_spanned_tuple,
+    FromSpannedFln, SpannedRecordDecoder, decode_spanned, decode_spanned_with_limits,
+    from_spanned_fln, from_unspanned, spanned_arg_get, with_spanned_any_constructor,
+    with_spanned_constructor, with_spanned_list, with_spanned_qualified_constructor,
+    with_spanned_record, with_spanned_record_exact, with_spanned_tuple,
 };
 
 const _: () = {

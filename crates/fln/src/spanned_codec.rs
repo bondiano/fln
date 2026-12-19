@@ -11,8 +11,8 @@ use std::hash::{BuildHasher, Hash};
 #[cfg(feature = "chrono")]
 use chrono::{DateTime, Utc};
 use fln_ast::{
-    BigInt, Span, Spanned, SpannedConstructor, SpannedField, SpannedValue, SpannedValueKind, Value,
-    parse_spanned,
+    BigInt, ParseLimits, Span, Spanned, SpannedConstructor, SpannedField, SpannedValue,
+    SpannedValueKind, Value, parse_spanned, parse_spanned_with_limits,
 };
 #[cfg(feature = "uuid")]
 use uuid::Uuid;
@@ -28,6 +28,23 @@ use crate::error::{DecodeError, DecodeErrors, DecodeResult, Error, alt};
 /// source [`Span`] and path) on schema/type mismatches.
 pub fn decode_spanned<T: FromSpannedFln>(source_name: &str, source: &str) -> Result<T, Error> {
     let ast = parse_spanned(source_name, source)?;
+    let decoded = from_spanned_fln(&ast)?;
+    Ok(decoded)
+}
+
+/// Parses an FLN document into a [`SpannedValue`] under custom [`ParseLimits`]
+/// and decodes it via [`FromSpannedFln`].
+///
+/// # Errors
+///
+/// Returns [`Error::Parse`] on syntax or limit errors, or [`Error::Decode`]
+/// (with exact source [`Span`] and path) on schema/type mismatches.
+pub fn decode_spanned_with_limits<T: FromSpannedFln>(
+    source_name: &str,
+    source: &str,
+    limits: ParseLimits,
+) -> Result<T, Error> {
+    let ast = parse_spanned_with_limits(source_name, source, limits)?;
     let decoded = from_spanned_fln(&ast)?;
     Ok(decoded)
 }
