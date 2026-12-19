@@ -343,7 +343,43 @@ pub const fn is_ident_continue(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-/// Returns `true` if `s` is a valid non-keyword lowercase identifier (and not bare `_`).
+/// The largest index a Flick numbered placeholder may have (`_255`).
+pub const MAX_PLACEHOLDER_INDEX: u32 = 255;
+
+/// Returns the trailing ASCII digits if `text` is a Flick numbered placeholder
+/// (`_1`, `_02`, `_256`, ...): exact `_` followed by one or more ASCII digits.
+///
+/// Names such as `_1_value`, `value_1`, and bare `_` return `None`.
+#[inline]
+pub fn placeholder_digits(text: &str) -> Option<&str> {
+    let digits = text.strip_prefix('_')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
+/// Returns the 1-based index of a well-formed Flick numbered placeholder
+/// (`_1`..=`_255`, with no leading zero).
+#[inline]
+pub fn placeholder_index(text: &str) -> Option<u32> {
+    let digits = placeholder_digits(text)?;
+    if digits.starts_with('0') || digits.len() > 3 {
+        return None;
+    }
+    digits.parse().ok().filter(|&n| n <= MAX_PLACEHOLDER_INDEX)
+}
+
+/// Returns `true` if `text` has the lexical form of a Flick numbered
+/// placeholder (`_` followed exclusively by ASCII digits, whether or not the
+/// index is in `1..=255`).
+///
+/// Flick reserves all such tokens as placeholders; they may never be used as
+/// identifiers or record field labels.
+#[inline]
+pub fn is_numbered_placeholder(text: &str) -> bool {
+    placeholder_digits(text).is_some()
+}
+
+/// Returns `true` if `s` is a valid non-keyword lowercase identifier (not bare
+/// `_` and not a numbered placeholder `_<digits>`).
 #[inline]
 pub fn is_valid_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -353,6 +389,7 @@ pub fn is_valid_ident(s: &str) -> bool {
     s != "_"
         && (first.is_ascii_lowercase() || first == b'_')
         && rest.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        && !is_numbered_placeholder(s)
         && !is_reserved_keyword(s)
 }
 
@@ -431,9 +468,32 @@ mod tests {
 
         assert!(is_valid_ident("host"));
         assert!(is_valid_ident("_private"));
+        assert!(is_valid_ident("_1_value"));
+        assert!(is_valid_ident("value_1"));
         assert!(!is_valid_ident("_"));
+        assert!(!is_valid_ident("_0"));
+        assert!(!is_valid_ident("_01"));
+        assert!(!is_valid_ident("_1"));
+        assert!(!is_valid_ident("_255"));
+        assert!(!is_valid_ident("_256"));
         assert!(!is_valid_ident("type"));
         assert!(!is_valid_ident("User"));
+
+        assert_eq!(placeholder_digits("_1"), Some("1"));
+        assert_eq!(placeholder_digits("_01"), Some("01"));
+        assert_eq!(placeholder_digits("_256"), Some("256"));
+        assert_eq!(placeholder_digits("_"), None);
+        assert_eq!(placeholder_digits("_1_value"), None);
+        assert_eq!(placeholder_digits("value_1"), None);
+
+        assert_eq!(placeholder_index("_1"), Some(1));
+        assert_eq!(placeholder_index("_255"), Some(MAX_PLACEHOLDER_INDEX));
+        assert_eq!(placeholder_index("_0"), None);
+        assert_eq!(placeholder_index("_01"), None);
+        assert_eq!(placeholder_index("_256"), None);
+        assert!(is_numbered_placeholder("_1"));
+        assert!(is_numbered_placeholder("_01"));
+        assert!(!is_numbered_placeholder("_1_value"));
 
         assert!(is_valid_con("User"));
         assert!(is_valid_con("HTTP2"));
@@ -449,11 +509,17 @@ mod tests {
 
         assert!(is_valid_record_field("host"));
         assert!(is_valid_record_field("Host"));
+        assert!(is_valid_record_field("_1_value"));
+        assert!(is_valid_record_field("value_1"));
         assert!(is_valid_record_field("orelse"));
         assert!(is_valid_record_field("catch"));
         assert!(is_valid_record_field("echo"));
         assert!(is_valid_record_field("todo"));
         assert!(!is_valid_record_field("type"));
         assert!(!is_valid_record_field("_"));
+        assert!(!is_valid_record_field("_1"));
+        assert!(!is_valid_record_field("_0"));
+        assert!(!is_valid_record_field("_01"));
+        assert!(!is_valid_record_field("_256"));
     }
 }

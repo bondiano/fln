@@ -66,18 +66,20 @@ pub mod spanned_codec;
 pub mod literals {
     pub use fln_literals::{
         CommentError, CommentKind, DecodedStringMap, DecodedUnit, EscapeHexCase, InterpolationMode,
-        Keyword, NumSuffix, NumberError, NumberErrorKind, NumberKind, RESERVED_KEYWORDS, Radix,
-        ScannedNumber, StringError, StringErrorKind, StringScanOutcome, StringStyle, bigint_digits,
-        bigint_digits_value, bigint_signed_digits_value, bigint_to_decimal, bigint_value,
-        decode_string, decode_string_mapped, decode_string_part, escape_string, float32_value,
+        Keyword, MAX_PLACEHOLDER_INDEX, NumSuffix, NumberError, NumberErrorKind, NumberKind,
+        RESERVED_KEYWORDS, Radix, ScannedNumber, StringError, StringErrorKind, StringScanOutcome,
+        StringStyle, bigint_digits, bigint_digits_value, bigint_signed_digits_value,
+        bigint_to_decimal, bigint_value, char_literal_end, decode_char, decode_string,
+        decode_string_mapped, decode_string_part, escape_char, escape_string, float32_value,
         integer_value, is_con_start, is_ident_continue, is_ident_start, is_integer_literal,
-        is_record_label_keyword, is_reserved_keyword, is_valid_con, is_valid_ident,
-        is_valid_module_name, is_valid_record_field, number_value, radix, raw_string_hashes,
-        scan_block_comment, scan_block_comment_recover, scan_line_comment, scan_number,
+        is_numbered_placeholder, is_record_label_keyword, is_reserved_keyword, is_valid_con,
+        is_valid_ident, is_valid_module_name, is_valid_record_field, number_value,
+        placeholder_digits, placeholder_index, radix, raw_string_hashes, scan_block_comment,
+        scan_block_comment_recover, scan_char, scan_char_recover, scan_line_comment, scan_number,
         scan_number_recover, scan_raw_string, scan_raw_string_recover, scan_string,
         scan_string_continuation, scan_string_continuation_recover, scan_string_recover,
-        split_number_suffix, unescape_str, unsigned_integer_value, write_escaped_string,
-        write_escaped_string_with_case,
+        split_number_suffix, unescape_str, unsigned_integer_value, write_escaped_char,
+        write_escaped_char_with_case, write_escaped_string, write_escaped_string_with_case,
     };
 }
 

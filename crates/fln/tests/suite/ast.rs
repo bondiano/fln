@@ -279,6 +279,25 @@ fn layout_records_and_indented_values() {
     assert!(parse_text("kw_from", "{ from = \"a\" }").is_err());
     assert!(parse_text("kw_error", "{ error = false }").is_err());
     assert!(parse_text("kw_underscore", "{ _ = 1 }").is_err());
+
+    // Flick numbered placeholders (`_1`, `_0`, `_01`, `_256`, ...) are never record fields,
+    // while underscored names with letters remain valid.
+    for bad in ["_0", "_01", "_1", "_255", "_256"] {
+        let doc = format!("{{ {bad} = 1 }}");
+        let err = parse_text("placeholder_field", &doc).expect_err("placeholder rejected");
+        assert!(
+            err.message().contains("numbered placeholder"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+    assert_eq!(
+        parse_text("underscored_ok", "{ _1_value = 1; value_1 = 2; _priv = 3 }"),
+        Ok(mk_record([
+            ("_1_value", Value::Int(1)),
+            ("value_1", Value::Int(2)),
+            ("_priv", Value::Int(3)),
+        ])),
+    );
 }
 
 #[test]

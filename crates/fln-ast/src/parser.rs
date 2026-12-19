@@ -13,9 +13,9 @@ use std::mem;
 
 use fln_literals::{
     InterpolationMode, Keyword, NumSuffix, NumberKind, StringScanOutcome, bigint_digits,
-    bigint_to_decimal, decode_string, float32_value, number_value, raw_string_hashes,
-    scan_block_comment_recover, scan_line_comment, scan_number_recover, scan_raw_string_recover,
-    scan_string_recover, unsigned_integer_value,
+    bigint_to_decimal, decode_string, float32_value, is_numbered_placeholder, number_value,
+    raw_string_hashes, scan_block_comment_recover, scan_line_comment, scan_number_recover,
+    scan_raw_string_recover, scan_string_recover, unsigned_integer_value,
 };
 
 use crate::bigint::BigInt;
@@ -164,6 +164,7 @@ enum TokKind {
     Con,
     RecordLabelKw,
     Keyword,
+    Placeholder,
     Number(NumberKind),
     String,
     Unknown,
@@ -752,6 +753,16 @@ impl<'src> Parser<'src> {
                     name_tok.span(),
                     format!(
                         "reserved Flick keyword `{}` cannot be used as a record field name",
+                        self.tok_text(name_tok)
+                    ),
+                    vec!["record field name".to_owned()],
+                ));
+            }
+            TokKind::Placeholder => {
+                return Err(self.error_at_span(
+                    name_tok.span(),
+                    format!(
+                        "numbered placeholder `{}` cannot be used as a record field name",
                         self.tok_text(name_tok)
                     ),
                     vec!["record field name".to_owned()],
@@ -1346,6 +1357,8 @@ fn scan_ascii_word(input: &str, start: usize) -> (usize, TokKind, bool) {
         let word = &input[start..end];
         if word == "_" {
             TokKind::Keyword
+        } else if is_numbered_placeholder(word) {
+            TokKind::Placeholder
         } else {
             match Keyword::parse(word) {
                 Some(Keyword::True) => TokKind::True,

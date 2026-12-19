@@ -11,24 +11,32 @@
 //!   and optional `\{...}` interpolation stop-points, raw strings `r#"..."#`,
 //!   dedented multi-line `"""..."""` strings, error-recovering scanning, and
 //!   source-offset-mapped decoding.
+//! - **Characters** ([`chars`]): single-line `'x'` / `'\n'` / `'\u{...}'`
+//!   character literal scanning, escape validation, decoding, and escaping.
 //! - **Comments** ([`comments`]): `//` line comments, `///` doc comments, and
 //!   nested `/* ... */` block comments.
 //! - **Keywords & identifiers** ([`keywords`]): typed [`Keyword`] enum, sorted
-//!   Flick reserved keyword table, and identifier / constructor / module /
-//!   record-field validators.
+//!   Flick reserved keyword table, numbered placeholder helpers (`_1`..`_255`),
+//!   and identifier / constructor / module / record-field validators.
 
+pub mod chars;
 pub mod comments;
 pub mod keywords;
 pub mod numbers;
 pub mod strings;
 
+pub use chars::{
+    char_literal_end, decode_char, escape_char, scan_char, scan_char_recover, write_escaped_char,
+    write_escaped_char_with_case,
+};
 pub use comments::{
     CommentError, CommentKind, scan_block_comment, scan_block_comment_recover, scan_line_comment,
 };
 pub use keywords::{
-    Keyword, RESERVED_KEYWORDS, is_con_start, is_ident_continue, is_ident_start,
-    is_record_label_keyword, is_reserved_keyword, is_valid_con, is_valid_ident,
-    is_valid_module_name, is_valid_record_field,
+    Keyword, MAX_PLACEHOLDER_INDEX, RESERVED_KEYWORDS, is_con_start, is_ident_continue,
+    is_ident_start, is_numbered_placeholder, is_record_label_keyword, is_reserved_keyword,
+    is_valid_con, is_valid_ident, is_valid_module_name, is_valid_record_field, placeholder_digits,
+    placeholder_index,
 };
 pub use numbers::{
     NumSuffix, NumberError, NumberErrorKind, NumberKind, Radix, ScannedNumber, bigint_digits,

@@ -530,7 +530,7 @@ fn scan_multiline_body_recover(
 }
 
 #[inline]
-const fn hex_nibble(b: u8) -> Option<u32> {
+pub(crate) const fn hex_nibble(b: u8) -> Option<u32> {
     match b {
         b'0'..=b'9' => Some((b - b'0') as u32),
         b'a'..=b'f' => Some((b - b'a' + 10) as u32),

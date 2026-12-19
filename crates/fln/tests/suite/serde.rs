@@ -375,6 +375,11 @@ fn serialization_rejects_non_finite_floats_strict_ints_and_invalid_struct_fields
         kind: String,
     }
 
+    #[derive(Serialize)]
+    struct PlaceholderField {
+        _1: i32,
+    }
+
     assert!(to_value(&f64::NAN).is_err());
     assert!(to_string(&f64::INFINITY).is_err());
     assert!(to_string(&f32::NEG_INFINITY).is_err());
@@ -397,4 +402,14 @@ fn serialization_rejects_non_finite_floats_strict_ints_and_invalid_struct_fields
     })
     .expect_err("reserved keyword rejected");
     assert_eq!(err.path(), &[PathSegment::Field("type".to_owned())]);
+
+    // Numbered placeholders are rejected as struct fields and fall back to `Map` in map values.
+    let err = to_value(&PlaceholderField { _1: 7 }).expect_err("placeholder field rejected");
+    assert_eq!(err.path(), &[PathSegment::Field("_1".to_owned())]);
+
+    let placeholder_map = BTreeMap::from([("_1".to_owned(), 7_i32)]);
+    assert_eq!(
+        to_string(&placeholder_map).expect("map fallback"),
+        r#"Map [("_1", 7)]"#
+    );
 }
