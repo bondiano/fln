@@ -125,10 +125,11 @@ pub use codec::{
 };
 pub use error::{DecodeError, DecodeErrors, DecodeResult, Error, PathSegment, alt};
 pub use fln_ast::{
-    BigInt, BigIntError, Constructor, DEFAULT_LINE_WIDTH, Doc, FLICK_LINE_WIDTH, FlnList,
+    BigInt, BigIntError, Comment, Constructor, DEFAULT_LINE_WIDTH, Doc, FLICK_LINE_WIDTH, FlnList,
     FlnRecord, FlnTuple, Float, LayoutOptions, NonFiniteFloatError, PageWidth, ParseError,
     ParseLimits, ParseOutput, Parser, RenderError, RenderMode, Span, Spanned, SpannedConstructor,
-    SpannedField, SpannedValue, SpannedValueKind, Value, mk_list, mk_record, mk_tuple,
+    SpannedField, SpannedValue, SpannedValueKind, Value, collect_comments, contains_comments,
+    format_text, format_text_with_limits, format_text_with_options, mk_list, mk_record, mk_tuple,
     parse_spanned, parse_spanned_recover, parse_spanned_recover_with_limits,
     parse_spanned_with_limits, parse_text, parse_text_with_limits, pretty_spanned_text,
     pretty_spanned_text_with_options, pretty_spanned_value, pretty_text, pretty_text_with_options,

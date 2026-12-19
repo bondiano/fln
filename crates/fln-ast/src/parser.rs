@@ -12,14 +12,15 @@ use std::fmt;
 use std::mem;
 
 use fln_literals::{
-    InterpolationMode, Keyword, NumSuffix, NumberKind, StringScanOutcome, bigint_digits,
-    bigint_to_decimal, decode_string, float32_value, is_numbered_placeholder, number_value,
-    raw_string_hashes, scan_block_comment_recover, scan_line_comment, scan_number_recover,
-    scan_raw_string_recover, scan_string_recover, unsigned_integer_value,
+    CommentKind, InterpolationMode, Keyword, NumSuffix, NumberKind, StringScanOutcome,
+    bigint_digits, bigint_to_decimal, decode_string, float32_value, is_numbered_placeholder,
+    number_value, raw_string_hashes, scan_block_comment_recover, scan_line_comment,
+    scan_number_recover, scan_raw_string_recover, scan_string_recover, unsigned_integer_value,
 };
 
 use crate::bigint::BigInt;
 use crate::float::Float;
+use crate::format::Comment;
 use crate::span::{Span, Spanned};
 use crate::spanned::{SpannedConstructor, SpannedField, SpannedValue, SpannedValueKind};
 use crate::value::Value;
@@ -220,6 +221,24 @@ pub fn parse_spanned_with_limits(
     parser.parse_doc_spanned()
 }
 
+pub(crate) fn parse_spanned_with_comments(
+    source_name: &str,
+    source: &str,
+    limits: ParseLimits,
+) -> Result<(SpannedValue, Vec<Comment>), ParseError> {
+    let mut parser = Parser::with_limits(source_name, source, limits);
+    parser.check_input_size()?;
+    let mut comments = Vec::new();
+    let (toks, errors) = tokenize_recover(source_name, source, Some(&mut comments));
+    if let Some(first) = errors.into_iter().next() {
+        return Err(first);
+    }
+    parser.toks = toks;
+    parser.lexed = true;
+    let spanned = parser.parse_doc_spanned()?;
+    Ok((spanned, comments))
+}
+
 /// Parses a single-expression FLN document with error recovery, collecting
 /// multiple lexical and syntax errors and returning a partial [`SpannedValue`]
 /// whenever possible.
@@ -414,7 +433,7 @@ impl<'src> Parser<'src> {
                 errors: vec![err],
             };
         }
-        let (toks, lex_errors) = tokenize_recover(&self.source_name, self.input);
+        let (toks, lex_errors) = tokenize_recover(&self.source_name, self.input, None);
         self.toks = toks;
         self.lexed = true;
         self.pos = 0;
@@ -1294,7 +1313,7 @@ impl<'src> Parser<'src> {
     fn ensure_lexed(&mut self) -> Result<(), ParseError> {
         if !self.lexed {
             self.check_input_size()?;
-            let (toks, errors) = tokenize_recover(&self.source_name, self.input);
+            let (toks, errors) = tokenize_recover(&self.source_name, self.input, None);
             if let Some(first) = errors.into_iter().next() {
                 return Err(first);
             }
@@ -1418,7 +1437,26 @@ fn fits_suffix(value: i128, suffix: NumSuffix) -> bool {
     }
 }
 
-fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError>) {
+#[inline]
+fn record_comment(
+    comments: Option<&mut Vec<Comment>>,
+    kind: CommentKind,
+    start: usize,
+    end: usize,
+) {
+    if let Some(list) = comments {
+        list.push(Comment {
+            kind,
+            span: Span::new(start, end),
+        });
+    }
+}
+
+fn tokenize_recover(
+    source_name: &str,
+    input: &str,
+    mut comments: Option<&mut Vec<Comment>>,
+) -> (Vec<Tok>, Vec<ParseError>) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos = 0_usize;
@@ -1462,7 +1500,8 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
                 line_has_token = false;
             }
             b'/' if bytes.get(pos + 1) == Some(&b'/') => {
-                let (end, _) = scan_line_comment(input, pos).expect("starts with //");
+                let (end, kind) = scan_line_comment(input, pos).expect("starts with //");
+                record_comment(comments.as_deref_mut(), kind, pos, end);
                 advance_col_single_line(&input[pos..end], &mut col);
                 pos = end;
             }
@@ -1476,6 +1515,7 @@ fn tokenize_recover(source_name: &str, input: &str) -> (Vec<Tok>, Vec<ParseError
                         vec!["*/".to_owned()],
                     ));
                 });
+                record_comment(comments.as_deref_mut(), CommentKind::Block, pos, end);
                 advance_col(&input[pos..end], &mut col, &mut line_has_token, true);
                 pos = end;
             }

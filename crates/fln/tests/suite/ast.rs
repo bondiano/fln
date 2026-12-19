@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use fln::literals::{NumSuffix, is_valid_con, is_valid_record_field};
+use fln::literals::{CommentKind, NumSuffix, is_valid_con, is_valid_record_field};
 use fln::{
     BigInt, Doc, FLICK_LINE_WIDTH, Float, LayoutOptions, PageWidth, ParseLimits, Parser,
     RenderError, RenderMode, Span, Spanned, SpannedField, SpannedValue, SpannedValueKind, Value,
-    decode_spanned_with_limits, decode_text_with_limits, mk_list, mk_record, mk_tuple,
+    collect_comments, contains_comments, decode_spanned_with_limits, decode_text_with_limits,
+    format_text, format_text_with_limits, format_text_with_options, mk_list, mk_record, mk_tuple,
     parse_spanned, parse_spanned_recover, parse_spanned_recover_with_limits,
     parse_spanned_with_limits, parse_text, parse_text_with_limits, pretty_spanned_text,
     pretty_text, pretty_text_with_options, pretty_with_header, render_spanned_text, render_text,
@@ -697,4 +698,351 @@ fn parse_limits_enforce_size_depth_nodes_and_collection_len() {
     assert!(decode_text_with_limits::<Vec<i64>>("ok", "[1, 2]", len2).is_ok());
     assert!(decode_text_with_limits::<Vec<i64>>("err", "[1, 2, 3]", len2).is_err());
     assert!(decode_spanned_with_limits::<Vec<i64>>("err", "[1, 2, 3]", len2).is_err());
+}
+
+#[test]
+fn comment_scanners_ignore_strings_and_detect_nested_comments() {
+    let no_comments = r##"App.Cfg {
+  url = "https://example.com/*not*/"
+  raw = r#"// also not a comment /* nope */"#
+  multi = """
+    // inside multiline
+    /* nested */
+    """
+}"##;
+    assert!(!contains_comments(no_comments));
+    assert!(collect_comments(no_comments).is_empty());
+
+    let with_comments = "\
+// line
+/// doc
+App.Cfg {
+  /* outer /* inner */ end */
+  url = \"https://example.com\"
+}";
+    assert!(contains_comments(with_comments));
+    let comments = collect_comments(with_comments);
+    let summary: Vec<(CommentKind, &str)> = comments
+        .iter()
+        .map(|c| (c.kind, c.text(with_comments)))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (CommentKind::Line, "// line"),
+            (CommentKind::Doc, "/// doc"),
+            (CommentKind::Block, "/* outer /* inner */ end */"),
+        ]
+    );
+}
+
+#[test]
+fn format_text_preserves_comments_across_records_lists_tuples_and_constructors() {
+    let cases = [
+        // Header + blank line + sections + trailing EOF comment.
+        "\
+// Header line 1
+/// Header doc
+
+App.Config {
+  // Server
+  host = \"localhost\" // default host
+  port = 8080i32
+
+  // Routes
+  routes = [
+    // root
+    \"/\", // home
+    \"/health\",
+    // end routes
+  ]
+
+  // Single-element tuple
+  single = (
+    1, // only
+  )
+
+  /* multi-line
+     block comment
+  */
+  nested = Some (
+    // inner constructor
+    Ok 42
+  )
+
+  // trailing inside record
+}
+
+// Footer",
+        // Inline single-line block comments stay compact when fitting on one line.
+        "{ a = /* val */ 1 /* note */; /* before b */ b = 2 }",
+        "[1 /* one */, /* two */ 2]",
+        "App.Point /* x */ (-1) /* y */ 2",
+        // Empty containers with comments.
+        "{\n  // empty record\n}",
+        "[\n  // empty list\n]",
+        "(\n  // empty unit\n)",
+        // Trailing comment on root line.
+        "App.Config { a = 1 } // root eol",
+        // Comments around `=` and inside redundant parens.
+        "{\n  a =\n    // rhs comment\n    1\n  b = (\n    2 // paren eol\n  )\n}",
+    ];
+
+    for (idx, src) in cases.iter().enumerate() {
+        let orig_ast = parse_text("case", src).expect("case parses");
+        let orig_comments: Vec<String> = collect_comments(src)
+            .iter()
+            .map(|c| normalize_comment(c.text(src)))
+            .collect();
+
+        let formatted = format_text("case", src).expect("formats cleanly");
+        let reparsed = parse_text("reparsed", &formatted)
+            .unwrap_or_else(|e| panic!("case {idx} invalid FLN:\n{formatted}\nerr: {e}"));
+        assert_eq!(reparsed, orig_ast, "case {idx} AST changed:\n{formatted}");
+
+        let formatted_comments: Vec<String> = collect_comments(&formatted)
+            .iter()
+            .map(|c| normalize_comment(c.text(&formatted)))
+            .collect();
+        assert_eq!(
+            formatted_comments, orig_comments,
+            "case {idx} comments changed:\n{formatted}"
+        );
+
+        let second = format_text("second", &formatted).expect("second format");
+        assert_eq!(second, formatted, "case {idx} not idempotent");
+    }
+
+    // Comment-free documents format identically to `pretty_spanned_text`.
+    let plain = "App.Config { z = 42i8; a = 1.5f32 }";
+    let spanned = parse_spanned("plain", plain).expect("plain");
+    assert_eq!(
+        format_text("plain", plain).expect("format plain"),
+        pretty_spanned_text(&spanned),
+    );
+
+    // Brace-hugging constructor records stay hugged with interior comments, and
+    // trailing root footer comments do not force a short single-line root to break.
+    let hugged = "// App settings\nApp.Config {\n  // listening port\n  port = 8080\n}";
+    assert_eq!(format_text("hugged", hugged).expect("hugged"), hugged);
+    let short_with_footer = "App.Config { a = 1 }\n// Footer";
+    assert_eq!(
+        format_text("footer", short_with_footer).expect("footer"),
+        short_with_footer
+    );
+
+    // Real fixture preserves header and nested block comment and is idempotent.
+    let fixture = include_str!("../fixtures/example.fln");
+    let formatted_fixture =
+        format_text_with_options("example.fln", fixture, LayoutOptions::flick())
+            .expect("format example.fln");
+    assert!(formatted_fixture.contains("// Sample FLN configuration"));
+    assert!(formatted_fixture.contains("/* nested /* block */ comment */"));
+    assert_eq!(
+        parse_text("reparse_fixture", &formatted_fixture),
+        parse_text("orig_fixture", fixture),
+    );
+    assert_eq!(
+        format_text_with_options("example2.fln", &formatted_fixture, LayoutOptions::flick()),
+        Ok(formatted_fixture),
+    );
+
+    // `format_text_with_limits` enforces resource bounds.
+    let tiny = ParseLimits {
+        max_nodes: 1,
+        ..ParseLimits::default()
+    };
+    assert!(format_text_with_limits("tiny", "[1, 2]", LayoutOptions::default(), tiny).is_err());
+}
+
+fn normalize_comment(raw: &str) -> String {
+    raw.lines().map(str::trim).collect::<Vec<_>>().join("\n")
+}
+
+fn inject_comments(value: &Value, seed: u64) -> String {
+    let mut out = String::new();
+    let mut state = seed.wrapping_add(1);
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        state >> 33
+    };
+    let mut counter = 0_usize;
+    let mut mk_comment = |kind: u64| {
+        counter += 1;
+        match kind % 4 {
+            0 => format!("// line_{counter}"),
+            1 => format!("/// doc_{counter}"),
+            2 => format!("/* blk_{counter} */"),
+            _ => format!("/* multi_{counter}\n   body_{counter} */"),
+        }
+    };
+
+    if next().is_multiple_of(2) {
+        out.push_str(&mk_comment(next()));
+        out.push('\n');
+    }
+    write_commented_value(value, 0, &mut out, &mut next, &mut mk_comment);
+    if next().is_multiple_of(2) {
+        out.push('\n');
+        out.push_str(&mk_comment(next()));
+    }
+    out
+}
+
+fn write_commented_seq(
+    open: &str,
+    close: &str,
+    items: &[Value],
+    indent: usize,
+    out: &mut String,
+    next: &mut impl FnMut() -> u64,
+    mk_comment: &mut impl FnMut(u64) -> String,
+) {
+    let pad = " ".repeat(indent);
+    let inner_pad = " ".repeat(indent + 2);
+    out.push_str(open);
+    out.push('\n');
+    for item in items {
+        if next().is_multiple_of(3) {
+            out.push_str(&inner_pad);
+            out.push_str(&mk_comment(next()));
+            out.push('\n');
+        }
+        out.push_str(&inner_pad);
+        write_commented_value(item, indent + 2, out, next, mk_comment);
+        out.push(',');
+        if next().is_multiple_of(3) {
+            out.push(' ');
+            out.push_str(&mk_comment(next()));
+        }
+        out.push('\n');
+    }
+    if next().is_multiple_of(4) {
+        out.push_str(&inner_pad);
+        out.push_str(&mk_comment(next()));
+        out.push('\n');
+    }
+    out.push_str(&pad);
+    out.push_str(close);
+}
+
+fn write_commented_value(
+    value: &Value,
+    indent: usize,
+    out: &mut String,
+    next: &mut impl FnMut() -> u64,
+    mk_comment: &mut impl FnMut(u64) -> String,
+) {
+    let pad = " ".repeat(indent);
+    let inner_pad = " ".repeat(indent + 2);
+    match value {
+        Value::List(items) if !items.is_empty() => {
+            write_commented_seq("[", "]", items, indent, out, next, mk_comment);
+        }
+        Value::Tuple(items) if !items.is_empty() => {
+            write_commented_seq("(", ")", items, indent, out, next, mk_comment);
+        }
+        Value::Record(fields) if !fields.is_empty() => {
+            out.push_str("{\n");
+            for (k, v) in fields {
+                if next().is_multiple_of(3) {
+                    out.push_str(&inner_pad);
+                    out.push_str(&mk_comment(next()));
+                    out.push('\n');
+                }
+                out.push_str(&inner_pad);
+                out.push_str(k);
+                out.push_str(" = ");
+                write_commented_value(v, indent + 2, out, next, mk_comment);
+                if next().is_multiple_of(3) {
+                    out.push(' ');
+                    out.push_str(&mk_comment(next()));
+                }
+                out.push('\n');
+            }
+            if next().is_multiple_of(4) {
+                out.push_str(&inner_pad);
+                out.push_str(&mk_comment(next()));
+                out.push('\n');
+            }
+            out.push_str(&pad);
+            out.push('}');
+        }
+        Value::Constructor(con) if !con.args.is_empty() => {
+            out.push_str(&con.full_name());
+            for arg in &con.args {
+                out.push('\n');
+                if next().is_multiple_of(3) {
+                    out.push_str(&inner_pad);
+                    out.push_str(&mk_comment(next()));
+                    out.push('\n');
+                }
+                out.push_str(&inner_pad);
+                let needs_parens = matches!(
+                    arg,
+                    Value::Int(n) if *n < 0
+                ) || matches!(arg, Value::BigInt(b) if b.is_negative())
+                    || matches!(arg, Value::Float(f) if f.into_inner().is_sign_negative())
+                    || matches!(arg, Value::Constructor(c) if !c.args.is_empty());
+                if needs_parens {
+                    out.push('(');
+                    write_commented_value(arg, indent + 2, out, next, mk_comment);
+                    out.push(')');
+                } else {
+                    write_commented_value(arg, indent + 2, out, next, mk_comment);
+                }
+            }
+        }
+        _ => out.push_str(&render_text(value)),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    #[test]
+    fn prop_format_preserves_ast_comments_and_idempotency(val in gen_value(), seed in any::<u64>()) {
+        let src = inject_comments(&val, seed);
+        let parsed = parse_text("<injected>", &src)
+            .unwrap_or_else(|e| panic!("injected source failed to parse:\n{src}\nerr: {e}"));
+        prop_assert_eq!(&parsed, &val);
+        let orig_comments: Vec<String> = collect_comments(&src)
+            .iter()
+            .map(|c| normalize_comment(c.text(&src)))
+            .collect();
+
+        for opts in [
+            LayoutOptions::default(),
+            LayoutOptions {
+                page_width: PageWidth::AvailablePerLine {
+                    line_width: 28,
+                    ribbon_fraction: 1.0,
+                },
+            },
+        ] {
+            let formatted = format_text_with_options("<injected>", &src, opts)
+                .unwrap_or_else(|e| panic!("format failed:\n{src}\nerr: {e}"));
+            let reparsed = parse_text("<formatted>", &formatted)
+                .unwrap_or_else(|e| panic!("reparse failed:\n{formatted}\nerr: {e}"));
+            prop_assert_eq!(&reparsed, &val, "AST changed:\n{}", formatted);
+
+            let formatted_comments: Vec<String> = collect_comments(&formatted)
+                .iter()
+                .map(|c| normalize_comment(c.text(&formatted)))
+                .collect();
+            prop_assert_eq!(
+                formatted_comments,
+                orig_comments.clone(),
+                "comments changed:\nsrc:\n{}\nformatted:\n{}",
+                src,
+                formatted
+            );
+
+            let second = format_text_with_options("<formatted>", &formatted, opts)
+                .unwrap_or_else(|e| panic!("second format failed:\n{formatted}\nerr: {e}"));
+            prop_assert_eq!(second, formatted, "not idempotent");
+        }
+    }
 }

@@ -2,6 +2,7 @@
 
 pub mod bigint;
 pub mod float;
+pub mod format;
 pub mod parser;
 pub mod printer;
 #[cfg(feature = "serde")]
@@ -16,6 +17,10 @@ pub use serde_impl::{BIGINT_NEWTYPE, SPANNED_END, SPANNED_NAME, SPANNED_START, S
 
 pub use bigint::{BigInt, BigIntError};
 pub use float::{Float, NonFiniteFloatError};
+pub use format::{
+    Comment, collect_comments, contains_comments, format_text, format_text_with_limits,
+    format_text_with_options,
+};
 pub use parser::{
     ParseError, ParseLimits, ParseOutput, Parser, parse_spanned, parse_spanned_recover,
     parse_spanned_recover_with_limits, parse_spanned_with_limits, parse_text,
@@ -36,6 +41,7 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<BigInt>();
     assert_send_sync::<BigIntError>();
+    assert_send_sync::<Comment>();
     assert_send_sync::<Constructor>();
     assert_send_sync::<Doc>();
     assert_send_sync::<Float>();

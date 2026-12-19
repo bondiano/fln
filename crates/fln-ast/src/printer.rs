@@ -22,7 +22,7 @@ pub const DEFAULT_LINE_WIDTH: usize = 80;
 /// Target line width used by Flick's canonical formatter (`flick fmt`).
 pub const FLICK_LINE_WIDTH: usize = 100;
 
-const INDENT_WIDTH: usize = 2;
+pub(crate) const INDENT_WIDTH: usize = 2;
 
 /// Strictness mode for fallible rendering via [`try_render_text`],
 /// [`try_pretty_text`], [`try_render_spanned_text`], and
@@ -661,7 +661,7 @@ fn is_huggable_value(value: &Value) -> bool {
     }
 }
 
-fn is_huggable_spanned(value: &SpannedValue) -> bool {
+pub(crate) fn is_huggable_spanned(value: &SpannedValue) -> bool {
     match &value.kind {
         SpannedValueKind::Record(fields) => !fields.is_empty(),
         SpannedValueKind::List(items) | SpannedValueKind::Tuple(items) => !items.is_empty(),
@@ -706,7 +706,7 @@ fn needs_parens_as_arg(value: &Value) -> bool {
     }
 }
 
-fn needs_parens_as_spanned_arg(value: &SpannedValue) -> bool {
+pub(crate) fn needs_parens_as_spanned_arg(value: &SpannedValue) -> bool {
     match &value.kind {
         SpannedValueKind::Int { value, .. } => *value < 0,
         SpannedValueKind::BigInt(b) => b.is_negative(),
@@ -933,7 +933,10 @@ fn fits(
                     return Fit::No;
                 }
             }
-            Doc::HardLine => return Fit::No,
+            Doc::HardLine => match mode {
+                FitMode::Flat | FitMode::ForcedFlat => return Fit::No,
+                FitMode::Break | FitMode::NextBreakFits => return Fit::UpToBreak,
+            },
             Doc::Line => match mode {
                 FitMode::Flat | FitMode::ForcedFlat => {
                     remaining -= 1;
