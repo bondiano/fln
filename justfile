@@ -47,6 +47,14 @@ bench:
     cargo bench -p fln-literals --bench literals
     cargo bench -p fln-ast --bench parse
 
+# Verify fuzz targets compile on nightly
+fuzz-check:
+    cargo +nightly check --manifest-path fuzz/Cargo.toml --bins
+
+# Run a cargo-fuzz target for TIME seconds (e.g. `just fuzz format_roundtrip 30`)
+fuzz TARGET TIME="30":
+    cargo +nightly fuzz run {{TARGET}} --fuzz-dir fuzz -- -max_total_time={{TIME}}
+
 # Run all test suites
 test: unit feature-test
 

@@ -1,0 +1,36 @@
+[package]
+name = "fln-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+fln-ast = { path = "../crates/fln-ast" }
+fln-literals = { path = "../crates/fln-literals" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "parse_recover"
+path = "fuzz_targets/parse_recover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "format_roundtrip"
+path = "fuzz_targets/format_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "literals"
+path = "fuzz_targets/literals.rs"
+test = false
+doc = false
+bench = false

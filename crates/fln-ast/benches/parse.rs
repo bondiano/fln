@@ -7,7 +7,10 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::Instant;
 
-use fln_ast::{parse_spanned, parse_spanned_recover, parse_text, render_text};
+use fln_ast::{
+    LayoutOptions, format_text_with_options, parse_spanned, parse_spanned_recover, parse_text,
+    render_text,
+};
 
 const WARMUP_ITERS: usize = 3;
 const MEASURE_ITERS: usize = 15;
@@ -71,6 +74,35 @@ fn bench<F: FnMut() -> usize>(name: &str, bytes_per_iter: usize, mut f: F) {
     );
 }
 
+fn build_commented_fln_document(entries: usize) -> String {
+    let mut out = String::with_capacity(entries * 520);
+    out.push_str("// Generated benchmark FLN document with comments & rich literals\nApp.Config {\n  // Version tuple\n  version = (0, 3, 0)\n  services = [\n");
+    for i in 0..entries {
+        let _ = writeln!(
+            out,
+            "    // Service entry {i}\n\
+             \x20   App.Service {{\n\
+             \x20     name = \"service-{i}\" // primary name\n\
+             \x20     flags = 0x{:04X}\n\
+             \x20     port = {}u16\n\
+             \x20     limit = 1_000_000_{:03}n\n\
+             \x20     pattern = r#\"^/api/v1/item_{i}/[0-9]+$\"#\n\
+             \x20     /* block note {i} */\n\
+             \x20     banner = \"\"\"\n\
+             \x20       Hello service-{i}\n\
+             \x20         line two\n\
+             \x20       \"\"\"\n\
+             \x20     retry = Some (3, 1.25e-1f32)\n\
+             \x20   }},",
+            i & 0xFFFF,
+            8000 + (i % 1000),
+            i % 1000,
+        );
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
 fn main() {
     let doc = build_fln_document(1_000);
     #[expect(clippy::cast_precision_loss, reason = "reporting")]
@@ -95,5 +127,24 @@ fn main() {
     let ast = parse_text("bench.fln", &doc).expect("valid bench document");
     bench("fln_render_text", doc.len(), || {
         render_text(black_box(&ast)).len()
+    });
+
+    bench("fln_format_text", doc.len(), || {
+        format_text_with_options("bench.fln", black_box(&doc), LayoutOptions::flick())
+            .expect("valid bench document")
+            .len()
+    });
+
+    let commented = build_commented_fln_document(500);
+    #[expect(clippy::cast_precision_loss, reason = "reporting")]
+    let commented_kib = commented.len() as f64 / 1024.0;
+    println!(
+        "Commented FLN document: {} bytes ({commented_kib:.2} KiB)",
+        commented.len()
+    );
+    bench("fln_format_commented", commented.len(), || {
+        format_text_with_options("bench.fln", black_box(&commented), LayoutOptions::flick())
+            .expect("valid commented bench document")
+            .len()
     });
 }
