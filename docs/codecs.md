@@ -5,16 +5,23 @@ Guide and reference for converting between Rust types and FLN values via `fln::c
 
 ## Top-Level Entry Points
 
-- `encode_text(&value)` converts any `T: ToFln` to AST and renders it on a single line.
-- `encode_pretty(&value)` converts any `T: ToFln` to AST and formats it with default 80-column
-  layout.
+- `encode_text(&value)` / `encode_pretty(&value)` convert any `T: ToFln` to AST and render it on a
+  single line or with default 80-column layout.
+- `try_encode_text(&value, mode)` / `try_encode_pretty(&value, options, mode)` validate the encoded
+  AST under [`RenderMode`] before rendering, returning `Result<String, RenderError>`.
 - `decode_text::<T>(source_name, source)` and `decode_text_with_limits::<T>(..., limits)` parse
   FLN text and decode it via `FromFln`, returning `Result<T, fln::Error>`
   (`Error::Parse(ParseError)` or `Error::Decode(DecodeError)`).
+- `decode_text_all::<T>` / `decode_text_all_with_limits::<T>` and
+  `decode_spanned_all::<T>` / `decode_spanned_all_with_limits::<T>` decode via
+  `FromFln::parse_fln_all` / `FromSpannedFln::parse_spanned_fln_all`, returning
+  `Result<T, fln::Errors>` (`Errors::Parse(ParseError)` or `Errors::Decode(DecodeErrors)`) with
+  every sibling field, element, argument, and unknown-field error collected in one pass.
 - `decode_spanned::<T>(source_name, source)` and `decode_spanned_with_limits::<T>(..., limits)`
   parse into [`SpannedValue`] and decode via `FromSpannedFln`, populating [`Spanned<T>`] fields
   and attaching byte [`Span`]s and [`PathSegment`] trails to `DecodeError`.
-- `from_fln::<T>(&ast)` and `from_spanned_fln::<T>(&spanned)` decode already-parsed ASTs.
+- `from_fln::<T>(&ast)` / `from_fln_all::<T>(&ast)` and `from_spanned_fln::<T>(&spanned)` /
+  `from_spanned_fln_all::<T>(&spanned)` decode already-parsed ASTs.
 
 ## Built-In Type Mappings
 
@@ -25,7 +32,8 @@ Guide and reference for converting between Rust types and FLN values via `fln::c
 | `std::convert::Infallible` | uninhabited | Always fails on decode |
 | `()` | `()` | Unit |
 | `bool` | `true` / `false` | |
-| `i8`, `i16`, `i32`, `i64`, `i128`, `u8`, `u16`, `u32`, `u64` | `42` | Checks target bounds via `TryFrom<i128>` |
+| `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize` | `42` | Checks target bounds via `TryFrom<i128>` |
+| `u128` | `42` or `340282...n` | Encodes as `Int` within `i128::MAX` and `BigInt` above; decodes from either |
 | `BigInt` | `42n` | Arbitrary-precision integer |
 | `f32`, `f64` | `42.0` | |
 | `String`, `Box<str>`, `&str`*, `Cow<str>`* | `"..."` | |
@@ -35,7 +43,7 @@ Guide and reference for converting between Rust types and FLN values via `fln::c
 | `Vec<T>`, `LinkedList<T>`, `[T; N]`*, `&[T]`* | `[a, b, c]` | |
 | `BTreeSet<T>`, `HashSet<T>` | `Set [a, b]` | Decodes `Set [...]` or bare `[...]` |
 | `BTreeMap<K, V>`, `HashMap<K, V>` | `Map [(k, v)]` | Decodes `Map [...]`, bare `[(k, v)]`, or `{ k = v }` (including `Spanned<String>` keys) |
-| `(A,)`, `(A, B)`, `(A, B, C)`, `(A, B, C, D)` | `(a,)`, `(a, b, ...)` | Native FLN tuples, exact arity |
+| `(A,)` .. `(A, ..., L)` (arity 1..=12) | `(a,)`, `(a, b, ...)` | Native FLN tuples, exact arity |
 | `uuid::Uuid` (`uuid` feature) | `Uuid "..."` | Decodes `Uuid "..."` or bare `"..."` |
 | `chrono::DateTime<Utc>` (`chrono` feature) | `Instant "1985-04-12T23:20:50.52Z"` | Formats RFC 3339 `Z`; decodes `Instant "..."` or bare RFC 3339 / `UTC`-suffixed strings |
 
@@ -50,9 +58,9 @@ Every combinator returns `DecodeResult<T>` (`Result<T, DecodeError>`) and compos
 - **Container guards**: `with_tuple`, `with_list`, `with_record`, `with_record_exact`, plus
   spanned counterparts `with_spanned_tuple`, `with_spanned_list`, `with_spanned_record`,
   `with_spanned_record_exact`.
-- **Strict record decoders**: `RecordDecoder` and `SpannedRecordDecoder` track accessed keys and
-  reject unknown fields (`finish` / `finish_all -> Result<(), DecodeErrors>`) with exact key spans
-  and field paths.
+- **Strict record decoders**: `RecordDecoder` and `SpannedRecordDecoder` track accessed keys,
+  support repeatable aliases (`field_aliases`, `field_opt_aliases`, `*_all`), and reject unknown
+  fields (`finish` / `finish_all -> Result<(), DecodeErrors>`) with exact key spans and field paths.
 - **Constructor guards**: `with_constructor`, `with_qualified_constructor`, `with_any_constructor`,
   and `with_spanned_*` equivalents.
 - **Indexing and field helpers**: `arg_get`, `spanned_arg_get`, `list_get`, `tuple_get`,
@@ -62,7 +70,7 @@ Every combinator returns `DecodeResult<T>` (`Result<T, DecodeError>`) and compos
 
 ## Optional `serde` Integration (`feature = "serde"`)
 
-Enable the opt-in `serde` feature (`fln = { version = "0.2", features = ["serde"] }`) to convert
+Enable the opt-in `serde` feature (`fln = { version = "0.3", features = ["serde"] }`) to convert
 any `serde::Serialize` / `serde::Deserialize` type via `fln::serde`:
 
 - `fln::serde::to_value(&v)` / `fln::serde::from_value(&ast)` convert to/from `Value`.

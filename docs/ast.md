@@ -28,7 +28,10 @@ any `IntoIterator`.
 For configs, manifests, and tooling that require exact source locations, `parse_spanned` and
 `parse_spanned_recover` produce [`SpannedValue`] trees carrying byte [`Span`]s on every expression,
 record key (`SpannedField`), and constructor path segment (`SpannedConstructor`), while preserving
-explicit numeric suffixes (`i8`..`u64`, `f32`) and source record field order.
+explicit numeric suffixes (`i8`..`u64`, `f32`), non-canonical numeric spellings (`0xFF`, `1_000`,
+`1.5e-3`, `0.1f32`, `10_000n`), string literal styles (`StringStyle`: `"..."`, `r#"..."#`,
+`"""..."""`), and source record field order. Both `Value` and `SpannedValue` also implement
+`std::str::FromStr`.
 
 All parsing entry points also offer `*_with_limits` variants (`parse_text_with_limits`,
 `parse_spanned_with_limits`, `parse_spanned_recover_with_limits`, and `Parser::with_limits`)
@@ -76,12 +79,15 @@ finite floats and Flick-sized integers) is a valid Flick expression:
   (`App.Config {`), lazy indentation without trailing spaces, and `Doc::write_pretty` streaming.
 - `try_render_text(&value, mode)` / `try_pretty_text(&value, options, mode)` and spanned siblings
   `try_render_spanned_text` / `try_pretty_spanned_text`: fallible rendering validating finite
-  floats, valid record field names, unique spanned record fields, valid constructor names and
-  module segments (`RenderMode::Fln`), plus Flick fixed-width integer bounds
+  floats, non-empty tuples (`RenderError::EmptyTuple`), valid record field names, unique spanned
+  record fields, valid constructor names and module segments, compatible/in-range numeric suffixes
+  (`RenderError::InvalidNumberSuffix`), consistent preserved raw literals
+  (`RenderError::InvalidRawLiteral`, `RenderMode::Fln`), plus Flick fixed-width integer bounds
   `i64::MIN..=u64::MAX` (`RenderMode::StrictFlick`).
 - `format_text(name, src)`, `format_text_with_options(name, src, options)`, and
   `format_text_with_limits(name, src, options, limits)`: format FLN source text while preserving
-  all `//`, `///`, and nested `/* ... */` comments, source field order, and numeric suffixes.
+  all `//`, `///`, and nested `/* ... */` comments, source field order, numeric suffixes and radix/
+  separator formatting, raw strings (`r#"..."#`), and re-indented multi-line strings (`"""..."""`).
   Comment scanning helpers `collect_comments` and `contains_comments` share `fln-literals` string
   and comment lexers.
 - `pretty_with_header(&value, header_lines, options)`: prefixes generated documents with `//`

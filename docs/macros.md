@@ -17,21 +17,39 @@ crate root.
 ## Derive Macros
 
 - `#[derive(ToFln)]`: emits `Value::Record` for named structs (or `Value::Constructor` when
-  annotated with `#[fln(constructor = "...")]`), and `Value::Constructor` for tuple structs, unit
-  structs, and enums.
-- `#[derive(FromFln)]`: generates `FromFln` using `RecordDecoder` and constructor matching.
-- `#[derive(FromSpannedFln)]`: generates `FromSpannedFln` using `SpannedRecordDecoder`, allowing
-  fields of type `fln::Spanned<T>` and reporting exact key/value spans on errors.
+  annotated with `#[fln(constructor = "...")]`), `Value::Constructor` for tuple structs, unit
+  structs, and enums, or delegates directly to the single active field for `#[fln(transparent)]`.
+- `#[derive(FromFln)]`: generates both fail-fast `parse_fln` and multi-error `parse_fln_all`
+  (`DecodeErrors`) using `RecordDecoder` and direct constructor dispatch.
+- `#[derive(FromSpannedFln)]`: generates both `parse_spanned_fln` and `parse_spanned_fln_all`
+  using `SpannedRecordDecoder`, allowing `fln::Spanned<T>` fields and reporting exact key/value
+  spans on errors.
+- **Generics**: all three derives automatically add `ToFln` / `FromFln` / `FromSpannedFln` `where`
+  bounds for generic type parameters used by active (non-`skip`, non-`with`) fields.
 
 Supported `#[fln(...)]` attributes:
 
-- Container: `deny_unknown_fields`, `constructor = "Name"`, `module = "App.Config"`,
-  `rename_all = "snake_case" | "camelCase" | "PascalCase"`.
-- Field: `rename = "name"`, `default`, `default = "path::to::fn"`, `skip_if = "path::to::pred"`
-  (alias `skip_serializing_if = "path::to::pred"`), `flatten` (merges nested records or
-  string-keyed maps into the enclosing record; put `deny_unknown_fields` on the flattened struct
-  rather than the outer container).
-- Variant: `rename = "ConName"`.
+- Container:
+  - `deny_unknown_fields`
+  - `constructor = "Name"` (structs only)
+  - `module = "App.Config"` (enums, unit/tuple structs, and named structs with `constructor = "..."`)
+  - `rename_all = "snake_case" | "camelCase" | "PascalCase"`
+  - `transparent` (structs with exactly 1 non-skipped field; delegates directly without a record or
+    constructor wrapper)
+  - `crate = "path::to::fln"` (overrides the `::fln` path in generated impls)
+- Field:
+  - `rename = "name"`
+  - `alias = "old_name"` (repeatable; accepted on decode, not emitted on encode)
+  - `default`, `default = "path::to::fn"`
+  - `skip` (omitted on encode; initialized with `Default::default()` or `default = "..."` on decode)
+  - `skip_if = "path::to::pred"` (alias `skip_serializing_if = "path::to::pred"`)
+  - `with = "mod_path"` (delegates encoding/decoding to `mod_path::to_fln`, `mod_path::parse_fln`,
+    and `mod_path::parse_spanned_fln`)
+  - `flatten` (merges nested records or string-keyed maps into the enclosing record; put
+    `deny_unknown_fields` on the flattened struct rather than the outer container)
+- Variant:
+  - `rename = "ConName"`
+  - `alias = "OldConName"` (repeatable; accepted on decode, not emitted on encode)
 
 ## Examples
 

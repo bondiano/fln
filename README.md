@@ -19,18 +19,22 @@ and recursion schemes for Rust.
   `[a, b]`, layout-aligned or `;`-separated records `{ f = v; ... }`, and qualified ADT
   constructors `Mod.Con arg1 arg2`, plus source-preserving `SpannedValue` /
   `parse_spanned_recover`, configurable `ParseLimits`, `RenderMode::StrictFlick` validation
-  (including record labels and constructor names), Wadler-Lindig pretty-printing with
-  `LayoutOptions::flick()` and `pretty_with_header`, and comment-preserving `format_text` /
-  `collect_comments` / `contains_comments`.
+  (including record labels, constructor names, non-empty tuples, numeric suffixes, and raw
+  literals), Wadler-Lindig pretty-printing with `LayoutOptions::flick()` and `pretty_with_header`,
+  and comment- and literal-style-preserving `format_text` / `pretty_spanned_text` (`"""..."""`,
+  `r#"..."#`, `0xFF`, `1_000`, `1.5e-3`), plus `collect_comments` / `contains_comments`.
 - **Typed & spanned codecs (`ToFln` / `FromFln` / `FromSpannedFln`)**: ergonomic `Result`-based
   combinators (`with_constructor`, `with_qualified_constructor`, `with_record`, `RecordDecoder`,
-  `SpannedRecordDecoder`, `field_get`, `arg_get`, `alt`, etc.) with native ML `Option`
-  (`None` / `Some x`), `Result` (`Ok x` / `Err e`), path/span-enriched `DecodeError`, and
-  multi-error `DecodeErrors`.
+  `SpannedRecordDecoder`, `field_get`, `arg_get`, `alt`, etc.), fallible `try_encode_text` /
+  `try_encode_pretty`, native ML `Option` (`None` / `Some x`), `Result` (`Ok x` / `Err e`),
+  `u128`/`isize`/`usize`, tuples up to arity 12, path/span-enriched `DecodeError`, and full
+  multi-error accumulation via `parse_*_all` / `decode_*_all` (`DecodeErrors` / `Errors`).
 - **Compile-time literals and derives (`fln::qq`, `#[derive(ToFln, FromFln, FromSpannedFln)]`)**:
   proc-macros (`fln!`, `fln_list!`, `fln_tuple!`, `fln_record!`, `from_fln!`) that validate FLN
-  syntax at compile time and emit direct AST constructors, plus derive macros for structs and enums
-  with `#[fln(...)]` field/container attributes.
+  syntax at compile time and emit direct AST constructors, plus generic-aware derive macros for
+  structs and enums with `#[fln(...)]` attributes (`deny_unknown_fields`, `constructor`, `module`,
+  `rename_all`, `transparent`, `crate`, `rename`, `alias`, `default`, `skip`, `skip_if`, `flatten`,
+  `with`) and automatic multi-error `parse_*_all` generation.
 - **Recursion schemes (`fln::functor`)**: non-recursive base functor `ValueF<R>` with `project`,
   `project_ref`, `embed`, `cata`, `cata_owned`, `para`, `ana`, and `hylo`.
 - **Safe by construction**: `#![forbid(unsafe_code)]` across the entire workspace; all public
@@ -42,7 +46,7 @@ Add `fln` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fln = "0.2"
+fln = "0.3"
 ```
 
 ### Cargo Features
@@ -61,7 +65,7 @@ dependencies:
 
 ```toml
 [dependencies]
-fln = { version = "0.2", default-features = false }
+fln = { version = "0.3", default-features = false }
 ```
 
 ## Quick Start
@@ -211,7 +215,9 @@ just lint          # fmt --check, clippy -D warnings (all targets + isolated fea
 just test          # workspace unit/property/doc tests + isolated feature matrix
 just doc           # build rustdoc with -D warnings
 just wasm          # check wasm32-unknown-unknown and wasm32-wasip2 builds
-just bench         # run fln-literals and fln-ast parsing benchmarks
+just bench         # run fln-literals and fln-ast parsing/formatting benchmarks
+just fuzz-check    # verify cargo-fuzz targets compile on nightly
+just fuzz format_roundtrip 30  # run a cargo-fuzz target for 30s
 just check         # full CI gate: lint + test + doc
 ```
 
