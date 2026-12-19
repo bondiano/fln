@@ -30,6 +30,7 @@
 //! # Ok::<(), fln::ParseError>(())
 //! ```
 
+use std::convert::Infallible;
 use std::mem;
 
 use fln_ast::{
@@ -189,10 +190,302 @@ pub fn embed(layer: ValueF<Value>) -> Value {
     }
 }
 
+fn unwrap_infallible<T>(res: Result<T, Infallible>) -> T {
+    match res {
+        Ok(v) => v,
+        Err(never) => match never {},
+    }
+}
+
+enum HyloFrame<S, A> {
+    Tuple {
+        remaining: Vec<S>,
+        built: Vec<A>,
+    },
+    List {
+        remaining: Vec<S>,
+        built: Vec<A>,
+    },
+    Record {
+        remaining: Vec<(String, S)>,
+        built: Vec<(String, A)>,
+        pending_key: Option<String>,
+    },
+    Constructor {
+        path: Vec<String>,
+        name: String,
+        remaining: Vec<S>,
+        built: Vec<A>,
+    },
+}
+
+enum HyloStep<S, A> {
+    Descend(S),
+    Finished(A),
+}
+
+impl<S, A> HyloFrame<S, A> {
+    fn push_child(&mut self, val: A) {
+        match self {
+            Self::Tuple { built, .. }
+            | Self::List { built, .. }
+            | Self::Constructor { built, .. } => built.push(val),
+            Self::Record {
+                built, pending_key, ..
+            } => {
+                if let Some(key) = pending_key.take() {
+                    built.push((key, val));
+                }
+            }
+        }
+    }
+}
+
+fn push_hylo_layer<S, A, E>(
+    layer: ValueF<S>,
+    stack: &mut Vec<HyloFrame<S, A>>,
+    alg: &mut impl FnMut(ValueF<A>) -> Result<A, E>,
+) -> Result<Option<A>, E> {
+    match layer {
+        ValueF::Unit => alg(ValueF::Unit).map(Some),
+        ValueF::Bool(b) => alg(ValueF::Bool(b)).map(Some),
+        ValueF::Int(i) => alg(ValueF::Int(i)).map(Some),
+        ValueF::BigInt(big) => alg(ValueF::BigInt(big)).map(Some),
+        ValueF::Float(d) => alg(ValueF::Float(d)).map(Some),
+        ValueF::Char(c) => alg(ValueF::Char(c)).map(Some),
+        ValueF::String(s) => alg(ValueF::String(s)).map(Some),
+        ValueF::Tuple(mut xs) => {
+            let cap = xs.len();
+            xs.reverse();
+            stack.push(HyloFrame::Tuple {
+                remaining: xs,
+                built: Vec::with_capacity(cap),
+            });
+            Ok(None)
+        }
+        ValueF::List(mut xs) => {
+            let cap = xs.len();
+            xs.reverse();
+            stack.push(HyloFrame::List {
+                remaining: xs,
+                built: Vec::with_capacity(cap),
+            });
+            Ok(None)
+        }
+        ValueF::Record(mut fields) => {
+            let cap = fields.len();
+            fields.reverse();
+            stack.push(HyloFrame::Record {
+                remaining: fields,
+                built: Vec::with_capacity(cap),
+                pending_key: None,
+            });
+            Ok(None)
+        }
+        ValueF::Constructor {
+            path,
+            name,
+            mut args,
+        } => {
+            let cap = args.len();
+            args.reverse();
+            stack.push(HyloFrame::Constructor {
+                path,
+                name,
+                remaining: args,
+                built: Vec::with_capacity(cap),
+            });
+            Ok(None)
+        }
+    }
+}
+
+fn advance_hylo_stack<S, A, E>(
+    stack: &mut Vec<HyloFrame<S, A>>,
+    alg: &mut impl FnMut(ValueF<A>) -> Result<A, E>,
+) -> Result<HyloStep<S, A>, E> {
+    let Some(top) = stack.last_mut() else {
+        unreachable!("hylo stack must be non-empty");
+    };
+    match top {
+        HyloFrame::Tuple { remaining, .. }
+        | HyloFrame::List { remaining, .. }
+        | HyloFrame::Constructor { remaining, .. } => {
+            if let Some(next) = remaining.pop() {
+                return Ok(HyloStep::Descend(next));
+            }
+            let layer = match stack.pop().expect("non-empty stack") {
+                HyloFrame::Tuple { built, .. } => ValueF::Tuple(built),
+                HyloFrame::List { built, .. } => ValueF::List(built),
+                HyloFrame::Constructor {
+                    path, name, built, ..
+                } => ValueF::Constructor {
+                    path,
+                    name,
+                    args: built,
+                },
+                HyloFrame::Record { .. } => unreachable!(),
+            };
+            alg(layer).map(HyloStep::Finished)
+        }
+        HyloFrame::Record {
+            remaining,
+            pending_key,
+            ..
+        } => {
+            if let Some((k, next)) = remaining.pop() {
+                *pending_key = Some(k);
+                return Ok(HyloStep::Descend(next));
+            }
+            let Some(HyloFrame::Record { built, .. }) = stack.pop() else {
+                unreachable!();
+            };
+            alg(ValueF::Record(built)).map(HyloStep::Finished)
+        }
+    }
+}
+
+struct ParaFrame<'a, A> {
+    pending_child: Option<&'a Value>,
+    kind: ParaKind<'a, A>,
+}
+
+enum ParaKind<'a, A> {
+    Tuple {
+        remaining: Vec<&'a Value>,
+        built: Vec<(&'a Value, A)>,
+    },
+    List {
+        remaining: Vec<&'a Value>,
+        built: Vec<(&'a Value, A)>,
+    },
+    Record {
+        remaining: Vec<(String, &'a Value)>,
+        built: Vec<(String, (&'a Value, A))>,
+        pending_key: Option<String>,
+    },
+    Constructor {
+        path: Vec<String>,
+        name: String,
+        remaining: Vec<&'a Value>,
+        built: Vec<(&'a Value, A)>,
+    },
+}
+
+fn push_para_layer<'a, A, E>(
+    layer: ValueF<&'a Value>,
+    stack: &mut Vec<ParaFrame<'a, A>>,
+    alg: &mut impl FnMut(ValueF<(&'a Value, A)>) -> Result<A, E>,
+) -> Result<Option<A>, E> {
+    let kind = match layer {
+        ValueF::Unit => return alg(ValueF::Unit).map(Some),
+        ValueF::Bool(b) => return alg(ValueF::Bool(b)).map(Some),
+        ValueF::Int(i) => return alg(ValueF::Int(i)).map(Some),
+        ValueF::BigInt(big) => return alg(ValueF::BigInt(big)).map(Some),
+        ValueF::Float(d) => return alg(ValueF::Float(d)).map(Some),
+        ValueF::Char(c) => return alg(ValueF::Char(c)).map(Some),
+        ValueF::String(s) => return alg(ValueF::String(s)).map(Some),
+        ValueF::Tuple(mut xs) => {
+            let cap = xs.len();
+            xs.reverse();
+            ParaKind::Tuple {
+                remaining: xs,
+                built: Vec::with_capacity(cap),
+            }
+        }
+        ValueF::List(mut xs) => {
+            let cap = xs.len();
+            xs.reverse();
+            ParaKind::List {
+                remaining: xs,
+                built: Vec::with_capacity(cap),
+            }
+        }
+        ValueF::Record(mut fields) => {
+            let cap = fields.len();
+            fields.reverse();
+            ParaKind::Record {
+                remaining: fields,
+                built: Vec::with_capacity(cap),
+                pending_key: None,
+            }
+        }
+        ValueF::Constructor {
+            path,
+            name,
+            mut args,
+        } => {
+            let cap = args.len();
+            args.reverse();
+            ParaKind::Constructor {
+                path,
+                name,
+                remaining: args,
+                built: Vec::with_capacity(cap),
+            }
+        }
+    };
+    stack.push(ParaFrame {
+        pending_child: None,
+        kind,
+    });
+    Ok(None)
+}
+
+fn advance_para_stack<'a, A, E>(
+    stack: &mut Vec<ParaFrame<'a, A>>,
+    alg: &mut impl FnMut(ValueF<(&'a Value, A)>) -> Result<A, E>,
+) -> Result<HyloStep<&'a Value, A>, E> {
+    let Some(top) = stack.last_mut() else {
+        unreachable!("para stack must be non-empty");
+    };
+    match &mut top.kind {
+        ParaKind::Tuple { remaining, .. }
+        | ParaKind::List { remaining, .. }
+        | ParaKind::Constructor { remaining, .. } => {
+            if let Some(next) = remaining.pop() {
+                top.pending_child = Some(next);
+                return Ok(HyloStep::Descend(next));
+            }
+            let layer = match stack.pop().expect("non-empty stack").kind {
+                ParaKind::Tuple { built, .. } => ValueF::Tuple(built),
+                ParaKind::List { built, .. } => ValueF::List(built),
+                ParaKind::Constructor {
+                    path, name, built, ..
+                } => ValueF::Constructor {
+                    path,
+                    name,
+                    args: built,
+                },
+                ParaKind::Record { .. } => unreachable!(),
+            };
+            alg(layer).map(HyloStep::Finished)
+        }
+        ParaKind::Record {
+            remaining,
+            pending_key,
+            ..
+        } => {
+            if let Some((k, next)) = remaining.pop() {
+                *pending_key = Some(k);
+                top.pending_child = Some(next);
+                return Ok(HyloStep::Descend(next));
+            }
+            let Some(ParaFrame {
+                kind: ParaKind::Record { built, .. },
+                ..
+            }) = stack.pop()
+            else {
+                unreachable!();
+            };
+            alg(ValueF::Record(built)).map(HyloStep::Finished)
+        }
+    }
+}
+
 /// Bottom-up fold (catamorphism) over a borrowed [`Value`].
 pub fn cata<A>(value: &Value, alg: &mut impl FnMut(ValueF<A>) -> A) -> A {
-    let layer = project_ref(value).map(|child| cata(child, alg));
-    alg(layer)
+    unwrap_infallible(try_cata(value, &mut |layer| Ok(alg(layer))))
 }
 
 /// Fallible bottom-up fold over a borrowed [`Value`], short-circuiting on the first error.
@@ -200,14 +493,12 @@ pub fn try_cata<A, E>(
     value: &Value,
     alg: &mut impl FnMut(ValueF<A>) -> Result<A, E>,
 ) -> Result<A, E> {
-    let layer = project_ref(value).try_map(|child| try_cata(child, alg))?;
-    alg(layer)
+    try_hylo(value, &mut |v| Ok(project_ref(v)), alg)
 }
 
 /// Consuming bottom-up fold (catamorphism) over an owned [`Value`].
 pub fn cata_owned<A>(value: Value, alg: &mut impl FnMut(ValueF<A>) -> A) -> A {
-    let layer = project(value).map(|child| cata_owned(child, alg));
-    alg(layer)
+    unwrap_infallible(try_cata_owned(value, &mut |layer| Ok(alg(layer))))
 }
 
 /// Fallible consuming bottom-up fold over an owned [`Value`], short-circuiting on the first error.
@@ -215,14 +506,12 @@ pub fn try_cata_owned<A, E>(
     value: Value,
     alg: &mut impl FnMut(ValueF<A>) -> Result<A, E>,
 ) -> Result<A, E> {
-    let layer = project(value).try_map(|child| try_cata_owned(child, alg))?;
-    alg(layer)
+    try_hylo(value, &mut |v| Ok(project(v)), alg)
 }
 
 /// Bottom-up fold (paramorphism) giving the algebra both each original child and its folded result.
 pub fn para<'a, A>(value: &'a Value, alg: &mut impl FnMut(ValueF<(&'a Value, A)>) -> A) -> A {
-    let layer = project_ref(value).map(|child| (child, para(child, alg)));
-    alg(layer)
+    unwrap_infallible(try_para(value, &mut |layer| Ok(alg(layer))))
 }
 
 /// Fallible bottom-up paramorphism over a borrowed [`Value`].
@@ -230,14 +519,42 @@ pub fn try_para<'a, A, E>(
     value: &'a Value,
     alg: &mut impl FnMut(ValueF<(&'a Value, A)>) -> Result<A, E>,
 ) -> Result<A, E> {
-    let layer = project_ref(value).try_map(|child| Ok((child, try_para(child, alg)?)))?;
-    alg(layer)
+    let mut stack: Vec<ParaFrame<'a, A>> = Vec::new();
+    let mut current = Some(value);
+    let mut finished: Option<A> = None;
+
+    loop {
+        if let Some(node) = current.take() {
+            finished = push_para_layer(project_ref(node), &mut stack, alg)?;
+        }
+        if let Some(val) = finished.take() {
+            let Some(top) = stack.last_mut() else {
+                return Ok(val);
+            };
+            let child = top.pending_child.take().expect("active child");
+            match &mut top.kind {
+                ParaKind::Tuple { built, .. }
+                | ParaKind::List { built, .. }
+                | ParaKind::Constructor { built, .. } => built.push((child, val)),
+                ParaKind::Record {
+                    built, pending_key, ..
+                } => {
+                    if let Some(key) = pending_key.take() {
+                        built.push((key, (child, val)));
+                    }
+                }
+            }
+        }
+        match advance_para_stack(&mut stack, alg)? {
+            HyloStep::Descend(next) => current = Some(next),
+            HyloStep::Finished(val) => finished = Some(val),
+        }
+    }
 }
 
 /// Top-down unfold (anamorphism) building a [`Value`] from a seed and coalgebra.
 pub fn ana<S>(seed: S, coalg: &mut impl FnMut(S) -> ValueF<S>) -> Value {
-    let layer = coalg(seed).map(|next_seed| ana(next_seed, coalg));
-    embed(layer)
+    unwrap_infallible(try_ana(seed, &mut |s| Ok(coalg(s))))
 }
 
 /// Fallible top-down unfold building a [`Value`] from a seed and fallible coalgebra.
@@ -245,8 +562,7 @@ pub fn try_ana<S, E>(
     seed: S,
     coalg: &mut impl FnMut(S) -> Result<ValueF<S>, E>,
 ) -> Result<Value, E> {
-    let layer = coalg(seed)?.try_map(|next_seed| try_ana(next_seed, coalg))?;
-    Ok(embed(layer))
+    try_hylo(seed, coalg, &mut |layer| Ok(embed(layer)))
 }
 
 /// Fused unfold-then-fold (hylomorphism) avoiding allocation of an intermediate [`Value`].
@@ -255,8 +571,9 @@ pub fn hylo<S, A>(
     coalg: &mut impl FnMut(S) -> ValueF<S>,
     alg: &mut impl FnMut(ValueF<A>) -> A,
 ) -> A {
-    let layer = coalg(seed).map(|next_seed| hylo(next_seed, coalg, alg));
-    alg(layer)
+    unwrap_infallible(try_hylo(seed, &mut |s| Ok(coalg(s)), &mut |layer| {
+        Ok(alg(layer))
+    }))
 }
 
 /// Fallible fused unfold-then-fold (hylomorphism) short-circuiting on either coalgebra or algebra errors.
@@ -265,8 +582,26 @@ pub fn try_hylo<S, A, E>(
     coalg: &mut impl FnMut(S) -> Result<ValueF<S>, E>,
     alg: &mut impl FnMut(ValueF<A>) -> Result<A, E>,
 ) -> Result<A, E> {
-    let layer = coalg(seed)?.try_map(|next_seed| try_hylo(next_seed, coalg, alg))?;
-    alg(layer)
+    let mut stack: Vec<HyloFrame<S, A>> = Vec::new();
+    let mut current = Some(seed);
+    let mut finished: Option<A> = None;
+
+    loop {
+        if let Some(s) = current.take() {
+            let layer = coalg(s)?;
+            finished = push_hylo_layer(layer, &mut stack, alg)?;
+        }
+        if let Some(val) = finished.take() {
+            let Some(top) = stack.last_mut() else {
+                return Ok(val);
+            };
+            top.push_child(val);
+        }
+        match advance_hylo_stack(&mut stack, alg)? {
+            HyloStep::Descend(next) => current = Some(next),
+            HyloStep::Finished(val) => finished = Some(val),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -576,10 +911,216 @@ pub fn embed_spanned(layer: SpannedValueF<SpannedValue>) -> SpannedValue {
     SpannedValue::new(kind, layer.span)
 }
 
+struct SpannedFoldFrame<'a, B> {
+    span: Span,
+    pending_child: Option<&'a SpannedValue>,
+    kind: SpannedFoldKind<'a, B>,
+}
+
+enum SpannedFoldKind<'a, B> {
+    Tuple {
+        remaining: Vec<&'a SpannedValue>,
+        built: Vec<B>,
+    },
+    List {
+        remaining: Vec<&'a SpannedValue>,
+        built: Vec<B>,
+    },
+    Record {
+        remaining: Vec<SpannedFieldF<&'a SpannedValue>>,
+        built: Vec<SpannedFieldF<B>>,
+        pending_field: Option<(Spanned<String>, Span)>,
+    },
+    Constructor {
+        path: Vec<Spanned<String>>,
+        name: Spanned<String>,
+        remaining: Vec<&'a SpannedValue>,
+        built: Vec<B>,
+    },
+}
+
+fn push_spanned_layer<'a, A, B, E>(
+    layer: SpannedValueF<&'a SpannedValue>,
+    stack: &mut Vec<SpannedFoldFrame<'a, B>>,
+    alg: &mut impl FnMut(SpannedValueF<B>) -> Result<A, E>,
+) -> Result<Option<A>, E> {
+    let span = layer.span;
+    let leaf = |kind: SpannedValueKindF<B>| SpannedValueF { kind, span };
+    let kind = match layer.kind {
+        SpannedValueKindF::Unit => return alg(leaf(SpannedValueKindF::Unit)).map(Some),
+        SpannedValueKindF::Bool(b) => return alg(leaf(SpannedValueKindF::Bool(b))).map(Some),
+        SpannedValueKindF::Int { value, suffix, raw } => {
+            return alg(leaf(SpannedValueKindF::Int { value, suffix, raw })).map(Some);
+        }
+        SpannedValueKindF::BigInt { value, raw } => {
+            return alg(leaf(SpannedValueKindF::BigInt { value, raw })).map(Some);
+        }
+        SpannedValueKindF::Float { value, suffix, raw } => {
+            return alg(leaf(SpannedValueKindF::Float { value, suffix, raw })).map(Some);
+        }
+        SpannedValueKindF::Char { value, raw } => {
+            return alg(leaf(SpannedValueKindF::Char { value, raw })).map(Some);
+        }
+        SpannedValueKindF::String { value, style, raw } => {
+            return alg(leaf(SpannedValueKindF::String { value, style, raw })).map(Some);
+        }
+        SpannedValueKindF::Tuple(mut xs) => {
+            let cap = xs.len();
+            xs.reverse();
+            SpannedFoldKind::Tuple {
+                remaining: xs,
+                built: Vec::with_capacity(cap),
+            }
+        }
+        SpannedValueKindF::List(mut xs) => {
+            let cap = xs.len();
+            xs.reverse();
+            SpannedFoldKind::List {
+                remaining: xs,
+                built: Vec::with_capacity(cap),
+            }
+        }
+        SpannedValueKindF::Record(mut fields) => {
+            let cap = fields.len();
+            fields.reverse();
+            SpannedFoldKind::Record {
+                remaining: fields,
+                built: Vec::with_capacity(cap),
+                pending_field: None,
+            }
+        }
+        SpannedValueKindF::Constructor {
+            path,
+            name,
+            mut args,
+        } => {
+            let cap = args.len();
+            args.reverse();
+            SpannedFoldKind::Constructor {
+                path,
+                name,
+                remaining: args,
+                built: Vec::with_capacity(cap),
+            }
+        }
+    };
+    stack.push(SpannedFoldFrame {
+        span,
+        pending_child: None,
+        kind,
+    });
+    Ok(None)
+}
+
+fn advance_spanned_stack<'a, A, B, E>(
+    stack: &mut Vec<SpannedFoldFrame<'a, B>>,
+    alg: &mut impl FnMut(SpannedValueF<B>) -> Result<A, E>,
+) -> Result<HyloStep<&'a SpannedValue, A>, E> {
+    let Some(top) = stack.last_mut() else {
+        unreachable!("spanned fold stack must be non-empty");
+    };
+    match &mut top.kind {
+        SpannedFoldKind::Tuple { remaining, .. }
+        | SpannedFoldKind::List { remaining, .. }
+        | SpannedFoldKind::Constructor { remaining, .. } => {
+            if let Some(next) = remaining.pop() {
+                top.pending_child = Some(next);
+                return Ok(HyloStep::Descend(next));
+            }
+            let frame = stack.pop().expect("non-empty stack");
+            let kind = match frame.kind {
+                SpannedFoldKind::Tuple { built, .. } => SpannedValueKindF::Tuple(built),
+                SpannedFoldKind::List { built, .. } => SpannedValueKindF::List(built),
+                SpannedFoldKind::Constructor {
+                    path, name, built, ..
+                } => SpannedValueKindF::Constructor {
+                    path,
+                    name,
+                    args: built,
+                },
+                SpannedFoldKind::Record { .. } => unreachable!(),
+            };
+            alg(SpannedValueF {
+                kind,
+                span: frame.span,
+            })
+            .map(HyloStep::Finished)
+        }
+        SpannedFoldKind::Record {
+            remaining,
+            pending_field,
+            ..
+        } => {
+            if let Some(field) = remaining.pop() {
+                *pending_field = Some((field.name, field.span));
+                top.pending_child = Some(field.value);
+                return Ok(HyloStep::Descend(field.value));
+            }
+            let Some(SpannedFoldFrame {
+                span,
+                kind: SpannedFoldKind::Record { built, .. },
+                ..
+            }) = stack.pop()
+            else {
+                unreachable!();
+            };
+            alg(SpannedValueF {
+                kind: SpannedValueKindF::Record(built),
+                span,
+            })
+            .map(HyloStep::Finished)
+        }
+    }
+}
+
+fn try_fold_spanned_ref<'a, A, B, E>(
+    value: &'a SpannedValue,
+    alg: &mut impl FnMut(SpannedValueF<B>) -> Result<A, E>,
+    wrap: &mut impl FnMut(&'a SpannedValue, A) -> B,
+) -> Result<A, E> {
+    let mut stack: Vec<SpannedFoldFrame<'a, B>> = Vec::new();
+    let mut current = Some(value);
+    let mut finished: Option<A> = None;
+
+    loop {
+        if let Some(node) = current.take() {
+            finished = push_spanned_layer(project_spanned_ref(node), &mut stack, alg)?;
+        }
+        if let Some(val) = finished.take() {
+            let Some(top) = stack.last_mut() else {
+                return Ok(val);
+            };
+            let child = top.pending_child.take().expect("active child");
+            let wrapped = wrap(child, val);
+            match &mut top.kind {
+                SpannedFoldKind::Tuple { built, .. }
+                | SpannedFoldKind::List { built, .. }
+                | SpannedFoldKind::Constructor { built, .. } => built.push(wrapped),
+                SpannedFoldKind::Record {
+                    built,
+                    pending_field,
+                    ..
+                } => {
+                    if let Some((name, span)) = pending_field.take() {
+                        built.push(SpannedFieldF {
+                            name,
+                            value: wrapped,
+                            span,
+                        });
+                    }
+                }
+            }
+        }
+        match advance_spanned_stack(&mut stack, alg)? {
+            HyloStep::Descend(next) => current = Some(next),
+            HyloStep::Finished(val) => finished = Some(val),
+        }
+    }
+}
+
 /// Bottom-up fold (catamorphism) over a borrowed [`SpannedValue`].
 pub fn cata_spanned<A>(value: &SpannedValue, alg: &mut impl FnMut(SpannedValueF<A>) -> A) -> A {
-    let layer = project_spanned_ref(value).map(|child| cata_spanned(child, alg));
-    alg(layer)
+    unwrap_infallible(try_cata_spanned(value, &mut |layer| Ok(alg(layer))))
 }
 
 /// Fallible bottom-up fold over a borrowed [`SpannedValue`].
@@ -587,8 +1128,7 @@ pub fn try_cata_spanned<A, E>(
     value: &SpannedValue,
     alg: &mut impl FnMut(SpannedValueF<A>) -> Result<A, E>,
 ) -> Result<A, E> {
-    let layer = project_spanned_ref(value).try_map(|child| try_cata_spanned(child, alg))?;
-    alg(layer)
+    try_fold_spanned_ref(value, alg, &mut |_, res| res)
 }
 
 /// Bottom-up paramorphism over a borrowed [`SpannedValue`].
@@ -596,8 +1136,7 @@ pub fn para_spanned<'a, A>(
     value: &'a SpannedValue,
     alg: &mut impl FnMut(SpannedValueF<(&'a SpannedValue, A)>) -> A,
 ) -> A {
-    let layer = project_spanned_ref(value).map(|child| (child, para_spanned(child, alg)));
-    alg(layer)
+    unwrap_infallible(try_para_spanned(value, &mut |layer| Ok(alg(layer))))
 }
 
 /// Fallible bottom-up paramorphism over a borrowed [`SpannedValue`].
@@ -605,7 +1144,5 @@ pub fn try_para_spanned<'a, A, E>(
     value: &'a SpannedValue,
     alg: &mut impl FnMut(SpannedValueF<(&'a SpannedValue, A)>) -> Result<A, E>,
 ) -> Result<A, E> {
-    let layer =
-        project_spanned_ref(value).try_map(|child| Ok((child, try_para_spanned(child, alg)?)))?;
-    alg(layer)
+    try_fold_spanned_ref(value, alg, &mut |node, res| (node, res))
 }

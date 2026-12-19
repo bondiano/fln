@@ -226,6 +226,17 @@ pub trait FlattenFromFln: Sized {
     /// record to be rejected after all direct and flattened fields are decoded.
     const DENY_UNKNOWN_FIELDS: bool = false;
 
+    /// Whether this flattened decoder consumes all remaining unread fields
+    /// (for example a catch-all map or `Value`), so structs with multiple
+    /// flattened fields decode concrete flattened structs before catch-alls.
+    const IS_CATCH_ALL: bool = false;
+
+    /// Returns whether this decoded flattened value expects unknown fields in
+    /// the enclosing record to be rejected.
+    fn deny_unknown_fields(&self) -> bool {
+        Self::DENY_UNKNOWN_FIELDS
+    }
+
     /// Returns `true` if any unread field belonging to `Self` is present in `dec`.
     fn has_any_field(dec: &RecordDecoder<'_>) -> bool;
 
@@ -242,6 +253,18 @@ pub trait FlattenFromFln: Sized {
 pub trait FromF64: Sized {
     /// Converts an `f64` into `Self`.
     fn from_f64(value: f64) -> Self;
+
+    /// Fallibly converts an `f64` into `Self`, rejecting non-finite or
+    /// out-of-range values.
+    fn try_from_f64(value: f64) -> DecodeResult<Self> {
+        if value.is_finite() {
+            Ok(Self::from_f64(value))
+        } else {
+            Err(DecodeError::new(format!(
+                "non-finite float `{value}` is not allowed in FLN"
+            )))
+        }
+    }
 }
 
 impl FromF64 for f64 {
@@ -257,6 +280,17 @@ impl FromF64 for f32 {
     )]
     fn from_f64(value: f64) -> Self {
         value as Self
+    }
+
+    fn try_from_f64(value: f64) -> DecodeResult<Self> {
+        let narrowed = Self::from_f64(value);
+        if narrowed.is_finite() {
+            Ok(narrowed)
+        } else {
+            Err(DecodeError::new(format!(
+                "float {value} out of range for `f32`"
+            )))
+        }
     }
 }
 
@@ -323,13 +357,13 @@ pub fn with_float<T>(value: &Value, f: impl FnOnce(f64) -> DecodeResult<T>) -> D
     }
 }
 
-/// Matches [`Value::Float`], converts it via [`FromF64`], and passes the result to `f`.
+/// Matches [`Value::Float`], converts it via [`FromF64::try_from_f64`], and passes the result to `f`.
 pub fn with_fractional<F, T>(value: &Value, f: impl FnOnce(F) -> DecodeResult<T>) -> DecodeResult<T>
 where
     F: FromF64,
 {
     match value {
-        Value::Float(d) => f(F::from_f64(d.into_inner())),
+        Value::Float(d) => f(F::try_from_f64(d.into_inner())?),
         other => unexpected(other, "float"),
     }
 }
@@ -410,7 +444,9 @@ impl<'a> RecordDecoder<'a> {
     ) -> DecodeResult<Option<(&'a str, &'a Value)>> {
         let mut matched: Option<(&'a str, &'a Value)> = None;
         let mut dup_err: Option<DecodeError> = None;
-        if let Some((key, val)) = self.record.get_key_value(name) {
+        if let Some((key, val)) = self.record.get_key_value(name)
+            && !self.seen.contains(key.as_str())
+        {
             self.seen.insert(key.as_str());
             matched = Some((key.as_str(), val));
         }
@@ -420,7 +456,9 @@ impl<'a> RecordDecoder<'a> {
                 continue;
             }
             checked_aliases.push(alias);
-            if let Some((key, val)) = self.record.get_key_value(alias) {
+            if let Some((key, val)) = self.record.get_key_value(alias)
+                && !self.seen.contains(key.as_str())
+            {
                 self.seen.insert(key.as_str());
                 if let Some((prev_key, _)) = matched {
                     dup_err.get_or_insert_with(|| {
@@ -832,7 +870,8 @@ pub fn with_qualified_constructor<'a, T>(
             Err(DecodeError::new(format!(
                 "unexpected constructor `{}`; expected `{expected_name}`",
                 con.full_name()
-            )))
+            ))
+            .with_expected([format!("constructor `{expected_name}`")]))
         }
         other => unexpected(
             other,
@@ -1063,9 +1102,10 @@ impl ToFln for usize {
 
 impl ToFln for u128 {
     fn to_fln(&self) -> Value {
-        match i128::try_from(*self) {
-            Ok(n) => Value::Int(n),
-            Err(_) => Value::BigInt(BigInt::from(*self)),
+        if let Ok(n) = u64::try_from(*self) {
+            Value::Int(i128::from(n))
+        } else {
+            Value::BigInt(BigInt::from(*self))
         }
     }
 }
@@ -1519,7 +1559,11 @@ impl FromFln for BigInt {
 
 impl FromFln for f64 {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        with_float(value, Ok)
+        with_float(value, |d| {
+            Float::try_new(d)
+                .map(Float::into_inner)
+                .map_err(|err| DecodeError::new(err.to_string()))
+        })
     }
 }
 
@@ -2147,7 +2191,12 @@ impl FlattenToFln for SpannedValue {
 }
 
 impl<T: FlattenFromFln> FlattenFromFln for Option<T> {
-    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const DENY_UNKNOWN_FIELDS: bool = false;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        self.as_ref().is_some_and(T::deny_unknown_fields)
+    }
 
     fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -2172,6 +2221,11 @@ impl<T: FlattenFromFln> FlattenFromFln for Option<T> {
 
 impl<T: FlattenFromFln> FlattenFromFln for Box<T> {
     const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        (**self).deny_unknown_fields()
+    }
 
     fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -2188,6 +2242,11 @@ impl<T: FlattenFromFln> FlattenFromFln for Box<T> {
 
 impl<T: FlattenFromFln> FlattenFromFln for Arc<T> {
     const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        (**self).deny_unknown_fields()
+    }
 
     fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -2204,6 +2263,11 @@ impl<T: FlattenFromFln> FlattenFromFln for Arc<T> {
 
 impl<T: FlattenFromFln> FlattenFromFln for Rc<T> {
     const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        (**self).deny_unknown_fields()
+    }
 
     fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -2219,6 +2283,8 @@ impl<T: FlattenFromFln> FlattenFromFln for Rc<T> {
 }
 
 impl<V: FromFln> FlattenFromFln for BTreeMap<String, V> {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }
@@ -2252,6 +2318,8 @@ impl<V: FromFln> FlattenFromFln for BTreeMap<String, V> {
 }
 
 impl<V: FromFln, S: BuildHasher + Default> FlattenFromFln for HashMap<String, V, S> {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }
@@ -2285,6 +2353,8 @@ impl<V: FromFln, S: BuildHasher + Default> FlattenFromFln for HashMap<String, V,
 }
 
 impl FlattenFromFln for Value {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }
@@ -2302,7 +2372,7 @@ impl FlattenFromFln for Value {
 #[cfg(feature = "chrono")]
 fn format_utc_inst(dt: DateTime<Utc>) -> String {
     let base = dt.format("%Y-%m-%dT%H:%M:%S");
-    let nanos = dt.timestamp_subsec_nanos();
+    let nanos = dt.timestamp_subsec_nanos() % 1_000_000_000;
     if nanos == 0 {
         format!("{base}Z")
     } else {

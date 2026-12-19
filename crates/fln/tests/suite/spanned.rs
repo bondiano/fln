@@ -607,3 +607,40 @@ fn spanned_inner_error_preservation_render_snippets_and_std_types() {
         "got:\n{rendered_all}"
     );
 }
+
+#[test]
+fn spanned_nan_constructor_expected_and_map_spans() {
+    #[derive(Debug)]
+    struct SpanlessBad(#[allow(dead_code)] u8);
+    impl fln::FromSpannedFln for SpanlessBad {
+        fn parse_spanned_fln(_value: &SpannedValue) -> fln::DecodeResult<Self> {
+            Err(fln::DecodeError::new("boom"))
+        }
+    }
+
+    // `FromSpannedFln` for `f64` rejects manually constructed non-finite floats.
+    let nan_sp = fln::SpannedValue::new(
+        fln::SpannedValueKind::Float {
+            value: Float::new(f64::NAN),
+            suffix: None,
+            raw: None,
+        },
+        Span::new(0, 3),
+    );
+    let nan_err = fln::from_spanned_fln::<f64>(&nan_sp).expect_err("NaN rejected");
+    assert_eq!(nan_err.span(), Some(Span::new(0, 3)));
+
+    // `with_spanned_constructor` attaches expected labels on constructor mismatch.
+    let other_con = parse_spanned("c", "Baz").expect("parses");
+    let c_err = fln::with_spanned_constructor("Foo", &other_con, |_| Ok(())).expect_err("mismatch");
+    assert_eq!(c_err.expected(), &["constructor `Foo`"]);
+
+    // Fail-fast map decoding from spanned records attaches key/value spans on spanless errors.
+    let map_src = "{ ok = 123 }";
+    let map_err =
+        decode_spanned::<BTreeMap<String, SpanlessBad>>("m.fln", map_src).expect_err("boom");
+    let Error::Decode(dec) = map_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(dec.span().and_then(|s| s.slice(map_src)), Some("123"));
+}

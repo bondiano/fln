@@ -5,9 +5,10 @@
 //!
 //! # Data model mapping
 //!
-//! - Primitives map directly to FLN `()`, `bool`, integers, finite `Float`, and
-//!   strings (`char` encodes as a 1-character string, `&[u8]` as a list of byte
-//!   integers, `u128` beyond `i128::MAX` as `BigInt`).
+//! - Primitives map directly to FLN `()`, `bool`, integers, finite `Float`,
+//!   `char` literals (`'c'`, while decoding also accepts legacy 1-character
+//!   strings), and strings (`&[u8]` encodes as a list of byte integers, `u128`
+//!   beyond `u64::MAX` as `BigInt`).
 //! - `Option<T>` encodes as `None` / `Some x`; deserialization accepts `None`,
 //!   `Some x`, and bare `x` values (allowing TOML-style optional config fields).
 //! - Structs encode as FLN records `{ field = value; ... }` (validating each

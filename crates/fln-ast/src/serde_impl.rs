@@ -168,7 +168,44 @@ impl<'de> Deserialize<'de> for BigInt {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct BigIntVisitor;
 
-        impl Visitor<'_> for BigIntVisitor {
+        impl<'de> Visitor<'de> for BigIntVisitor {
+            type Value = BigInt;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an integer or decimal BigInt string")
+            }
+
+            fn visit_i64<E: DeError>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(BigInt::from(v))
+            }
+
+            fn visit_i128<E: DeError>(self, v: i128) -> Result<Self::Value, E> {
+                Ok(BigInt::from(v))
+            }
+
+            fn visit_u64<E: DeError>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(BigInt::from(v))
+            }
+
+            fn visit_u128<E: DeError>(self, v: u128) -> Result<Self::Value, E> {
+                Ok(BigInt::from(v))
+            }
+
+            fn visit_str<E: DeError>(self, v: &str) -> Result<Self::Value, E> {
+                BigInt::parse(v).map_err(DeError::custom)
+            }
+
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                deserializer.deserialize_any(BigIntInnerVisitor)
+            }
+        }
+
+        struct BigIntInnerVisitor;
+
+        impl Visitor<'_> for BigIntInnerVisitor {
             type Value = BigInt;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -196,7 +233,7 @@ impl<'de> Deserialize<'de> for BigInt {
             }
         }
 
-        deserializer.deserialize_any(BigIntVisitor)
+        deserializer.deserialize_newtype_struct(BIGINT_NEWTYPE, BigIntVisitor)
     }
 }
 
@@ -297,6 +334,17 @@ fn serialize_constructor<S: Serializer>(
         return map.end();
     }
 
+    if con.path.is_empty()
+        && con.name == "Set"
+        && let [Value::List(items)] = con.args.as_slice()
+    {
+        let mut seq = serializer.serialize_seq(Some(items.len()))?;
+        for item in items {
+            seq.serialize_element(item)?;
+        }
+        return seq.end();
+    }
+
     let full = con.full_name();
     match con.args.as_slice() {
         [] => serializer.serialize_str(&full),
@@ -327,95 +375,99 @@ impl Serialize for TupleSlice<'_> {
 
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ValueVisitor;
-
-        impl<'de> Visitor<'de> for ValueVisitor {
-            type Value = Value;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("any FLN value")
-            }
-
-            fn visit_bool<E: DeError>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(Value::Bool(v))
-            }
-
-            fn visit_i64<E: DeError>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(Value::Int(i128::from(v)))
-            }
-
-            fn visit_i128<E: DeError>(self, v: i128) -> Result<Self::Value, E> {
-                Ok(Value::Int(v))
-            }
-
-            fn visit_u64<E: DeError>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(Value::Int(i128::from(v)))
-            }
-
-            fn visit_u128<E: DeError>(self, v: u128) -> Result<Self::Value, E> {
-                match i128::try_from(v) {
-                    Ok(n) => Ok(Value::Int(n)),
-                    Err(_) => Ok(Value::BigInt(BigInt::from(v))),
-                }
-            }
-
-            fn visit_f64<E: DeError>(self, v: f64) -> Result<Self::Value, E> {
-                Float::try_new(v).map(Value::Float).map_err(DeError::custom)
-            }
-
-            fn visit_char<E: DeError>(self, v: char) -> Result<Self::Value, E> {
-                Ok(Value::Char(v))
-            }
-
-            fn visit_str<E: DeError>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Value::String(v.to_owned()))
-            }
-
-            fn visit_string<E: DeError>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Value::String(v))
-            }
-
-            fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<Self::Value, E> {
-                Ok(Value::List(
-                    v.iter().map(|&b| Value::Int(i128::from(b))).collect(),
-                ))
-            }
-
-            fn visit_none<E: DeError>(self) -> Result<Self::Value, E> {
-                Ok(Value::unit_constructor("None"))
-            }
-
-            fn visit_some<D: Deserializer<'de>>(
-                self,
-                deserializer: D,
-            ) -> Result<Self::Value, D::Error> {
-                let inner = Value::deserialize(deserializer)?;
-                Ok(Value::constructor("Some", [inner]))
-            }
-
-            fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> {
-                Ok(Value::Unit)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
-                while let Some(elem) = seq.next_element()? {
-                    items.push(elem);
-                }
-                Ok(Value::List(items))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut entries: Vec<(Value, Value)> =
-                    Vec::with_capacity(map.size_hint().unwrap_or(0).min(1024));
-                while let Some((k, v)) = map.next_entry()? {
-                    entries.push((k, v));
-                }
-                Ok(entries_to_record_or_map(entries))
-            }
-        }
-
         deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+struct ValueVisitor;
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any FLN value")
+    }
+
+    fn visit_bool<E: DeError>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E: DeError>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(Value::Int(i128::from(v)))
+    }
+
+    fn visit_i128<E: DeError>(self, v: i128) -> Result<Self::Value, E> {
+        Ok(Value::Int(v))
+    }
+
+    fn visit_u64<E: DeError>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(Value::Int(i128::from(v)))
+    }
+
+    fn visit_u128<E: DeError>(self, v: u128) -> Result<Self::Value, E> {
+        match i128::try_from(v) {
+            Ok(n) => Ok(Value::Int(n)),
+            Err(_) => Ok(Value::BigInt(BigInt::from(v))),
+        }
+    }
+
+    fn visit_f64<E: DeError>(self, v: f64) -> Result<Self::Value, E> {
+        Float::try_new(v).map(Value::Float).map_err(DeError::custom)
+    }
+
+    fn visit_char<E: DeError>(self, v: char) -> Result<Self::Value, E> {
+        Ok(Value::Char(v))
+    }
+
+    fn visit_str<E: DeError>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E: DeError>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_bytes<E: DeError>(self, v: &[u8]) -> Result<Self::Value, E> {
+        Ok(Value::List(
+            v.iter().map(|&b| Value::Int(i128::from(b))).collect(),
+        ))
+    }
+
+    fn visit_none<E: DeError>(self) -> Result<Self::Value, E> {
+        Ok(Value::unit_constructor("None"))
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        let inner = Value::deserialize(deserializer)?;
+        Ok(Value::constructor("Some", [inner]))
+    }
+
+    fn visit_newtype_struct<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        BigInt::deserialize(deserializer).map(Value::BigInt)
+    }
+
+    fn visit_unit<E: DeError>(self) -> Result<Self::Value, E> {
+        Ok(Value::Unit)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+        while let Some(elem) = seq.next_element()? {
+            items.push(elem);
+        }
+        Ok(Value::List(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries: Vec<(Value, Value)> =
+            Vec::with_capacity(map.size_hint().unwrap_or(0).min(1024));
+        while let Some((k, v)) = map.next_entry()? {
+            entries.push((k, v));
+        }
+        Ok(entries_to_record_or_map(entries))
     }
 }
 

@@ -333,3 +333,247 @@ fn raw_identifiers_case_rules_and_multi_alias_collisions() {
         "unexpected non-duplicate error: {errs:?}"
     );
 }
+
+#[test]
+fn derive_unqualified_constructors_with_collect_all() {
+    use fln::{FromFln, FromSpannedFln, ToFln, decode_spanned_all, decode_text_all};
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    struct Point(i32, i32);
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    struct Marker;
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    #[fln(constructor = "User")]
+    struct NamedCon {
+        id: u32,
+        name: String,
+    }
+
+    assert_eq!(
+        decode_text_all::<Point>("pt", "Point 3 4").expect("pt"),
+        Point(3, 4)
+    );
+    assert_eq!(
+        decode_spanned_all::<Point>("pt", "Point 3 4").expect("pt sp"),
+        Point(3, 4)
+    );
+    assert_eq!(
+        decode_text_all::<Marker>("m", "Marker").expect("marker"),
+        Marker
+    );
+    assert_eq!(
+        decode_spanned_all::<Marker>("m", "Marker").expect("marker sp"),
+        Marker
+    );
+    let user = NamedCon {
+        id: 1,
+        name: "Ada".to_owned(),
+    };
+    assert_eq!(
+        decode_text_all::<NamedCon>("u", &encode_text(&user)).expect("u"),
+        user
+    );
+    assert_eq!(
+        decode_spanned_all::<NamedCon>("u", &encode_text(&user)).expect("u sp"),
+        user
+    );
+}
+
+#[test]
+fn derive_flatten_ordering_overlap_and_optional_strict() {
+    use std::collections::BTreeMap;
+
+    use fln::{FromFln, FromSpannedFln, ToFln, Value, decode_spanned_all};
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    struct Inner {
+        port: u16,
+    }
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    struct CatchAllFirst {
+        #[fln(flatten)]
+        extra: BTreeMap<String, Value>,
+        #[fln(flatten)]
+        inner: Inner,
+    }
+
+    #[derive(Debug, PartialEq, Eq, FromFln, FromSpannedFln)]
+    struct OuterOverlap {
+        port: u16,
+        #[fln(flatten)]
+        inner: Option<Inner>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, FromFln, FromSpannedFln)]
+    #[fln(deny_unknown_fields)]
+    struct StrictTls {
+        cert: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq, FromFln, FromSpannedFln)]
+    struct LooseServer {
+        host: String,
+        #[fln(flatten)]
+        tls: Option<StrictTls>,
+    }
+
+    let caf_src = r#"{ port = 8080; env = "prod" }"#;
+    let caf: CatchAllFirst = decode_text("caf", caf_src).expect("catch-all first");
+    assert_eq!(caf.inner.port, 8080);
+    assert_eq!(caf.extra.len(), 1);
+    assert_eq!(
+        caf.extra.get("env"),
+        Some(&Value::String("prod".to_owned()))
+    );
+    let caf_sp: CatchAllFirst = decode_spanned("caf", caf_src).expect("spanned catch-all first");
+    assert_eq!(caf_sp, caf);
+
+    let ov: OuterOverlap = decode_text("ov", "{ port = 8080 }").expect("outer wins");
+    assert_eq!(ov.port, 8080);
+    assert_eq!(ov.inner, None);
+    let ov_sp: OuterOverlap = decode_spanned("ov", "{ port = 8080 }").expect("spanned outer wins");
+    assert_eq!(ov_sp, ov);
+
+    let loose: LooseServer = decode_text("ls", r#"{ host = "localhost"; debug = true }"#)
+        .expect("absent Option<Strict>");
+    assert_eq!(loose.tls, None);
+    let loose_sp: LooseServer = decode_spanned("ls", r#"{ host = "localhost"; debug = true }"#)
+        .expect("spanned absent Option<Strict>");
+    assert_eq!(loose_sp, loose);
+
+    assert!(
+        decode_text::<LooseServer>(
+            "ls_strict",
+            r#"{ host = "localhost"; cert = "a.pem"; debug = true }"#
+        )
+        .is_err()
+    );
+    assert!(
+        decode_spanned_all::<LooseServer>(
+            "ls_strict_all",
+            r#"{ host = "localhost"; cert = "a.pem"; debug = true }"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn derive_hygiene_generics_spanned_with_and_case_regressions() {
+    use std::borrow::Cow;
+    use std::marker::PhantomData;
+
+    use fln::{Error, FromFln, FromSpannedFln, Span, ToFln};
+
+    fn value() -> u32 {
+        77
+    }
+
+    trait HasAssoc {
+        type Assoc;
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct NoCodec;
+    impl HasAssoc for NoCodec {
+        type Assoc = u32;
+    }
+
+    #[derive(Debug, PartialEq, Eq, FromFln, FromSpannedFln)]
+    struct DefaultValueFn {
+        #[fln(default = "value")]
+        n: u32,
+    }
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    struct Packet<const N: usize> {
+        #[fln(default)]
+        bytes: [u8; N],
+    }
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    struct AssocHolder<T: HasAssoc> {
+        item: T::Assoc,
+        marker: PhantomData<T>,
+    }
+
+    #[derive(ToFln, FromFln, FromSpannedFln)]
+    struct CowWrap<'a, T: ?Sized + ToOwned> {
+        val: Cow<'a, T>,
+    }
+
+    mod spanless_with {
+        use fln::{DecodeError, DecodeResult, SpannedValue};
+        pub fn parse_spanned_fln(_v: &SpannedValue) -> DecodeResult<u32> {
+            Err(DecodeError::new("bad transparent"))
+        }
+    }
+
+    #[derive(Debug, FromSpannedFln)]
+    #[fln(transparent)]
+    struct TransWith(
+        #[fln(with = "spanless_with")]
+        #[allow(dead_code)]
+        u32,
+    );
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln)]
+    #[fln(rename_all = "camelCase")]
+    struct TrailingUnderscore {
+        type_: u32,
+    }
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln)]
+    #[fln(rename_all = "PascalCase")]
+    struct LeadingDigitUnderscore {
+        _1_value: u32,
+    }
+
+    assert_eq!(
+        decode_text::<DefaultValueFn>("dv", "{}"),
+        Ok(DefaultValueFn { n: 77 })
+    );
+    assert_eq!(
+        decode_spanned::<DefaultValueFn>("dv", "{}"),
+        Ok(DefaultValueFn { n: 77 })
+    );
+
+    assert_eq!(
+        decode_text::<Packet<4>>("pkt", "{}"),
+        Ok(Packet { bytes: [0; 4] })
+    );
+    assert_eq!(
+        decode_spanned::<Packet<4>>("pkt", "{ bytes = [1, 2, 3, 4] }"),
+        Ok(Packet {
+            bytes: [1, 2, 3, 4],
+        })
+    );
+
+    let ah = AssocHolder::<NoCodec> {
+        item: 9,
+        marker: PhantomData,
+    };
+    let ah_s = encode_text(&ah);
+    assert_eq!(decode_text::<AssocHolder<NoCodec>>("ah", &ah_s), Ok(ah));
+
+    let cw: CowWrap<'_, str> = decode_text("cw", r#"{ val = "hi" }"#).expect("cow");
+    assert_eq!(cw.val, "hi");
+    assert_eq!(encode_text(&cw), r#"{ val = "hi" }"#);
+
+    let tw_err = decode_spanned::<TransWith>("tw", "12345").expect_err("err");
+    let Error::Decode(dec) = tw_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(dec.span(), Some(Span::new(0, 5)));
+
+    assert_eq!(
+        encode_text(&TrailingUnderscore { type_: 5 }),
+        "{ type_ = 5 }"
+    );
+    assert_eq!(
+        encode_text(&LeadingDigitUnderscore { _1_value: 8 }),
+        "{ _1Value = 8 }"
+    );
+}

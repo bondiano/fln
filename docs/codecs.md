@@ -32,14 +32,14 @@ Guide and reference for converting between Rust types and FLN values via `fln::c
 | --- | --- | --- |
 | `Value` / `SpannedValue` | unchanged | Full `ToFln` + `FromFln` / `FromSpannedFln` |
 | `Spanned<T>` | same as `T` | Implements `ToFln` (delegates to inner `T`) and `FromSpannedFln` (attaches source byte `Span`) |
-| `Span` | `(start, end)` | Exact 2-tuple of byte offsets |
+| `Span` | `{ start = 0; end = 5 }` | Encodes as record; decodes record or 2-tuple `(start, end)` |
 | `Float` | `42.0` | Ordered finite float wrapper |
 | `std::convert::Infallible` | uninhabited | Always fails on decode |
 | `()`, `PhantomData<T>` | `()` | Unit |
 | `bool` | `true` / `false` | |
 | `i8`, `i16`, `i32`, `i64`, `i128`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize` | `42` | Checks target bounds via `TryFrom<i128>` |
 | `NonZeroI8`..`NonZeroI128`, `NonZeroIsize`, `NonZeroU8`..`NonZeroU128`, `NonZeroUsize` | `42` | Rejects `0` on decode |
-| `u128` | `42` or `340282...n` | Encodes as `Int` within `i128::MAX` and `BigInt` above; decodes from either |
+| `u128` | `42` or `340282...n` | Encodes as `Int` within `u64::MAX` and `BigInt` above; decodes from either |
 | `BigInt` | `42n` | Arbitrary-precision integer |
 | `f32`, `f64` | `42.0` | `f32` rejects out-of-range values rather than overflowing to infinity |
 | `char` | `'c'` | Encodes as `Value::Char`; decodes both `'c'` and legacy 1-char `"c"` |

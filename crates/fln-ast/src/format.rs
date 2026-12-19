@@ -230,16 +230,19 @@ impl<'src> Formatter<'src> {
     }
 
     fn format_document(&mut self, root: &SpannedValue) -> Doc {
-        let mut parts = Vec::new();
         let leading = self.take_before(root.span.start);
-        if !leading.is_empty() {
-            self.push_leading_comments(&mut parts, &leading, None, root.span.start);
-        }
-        parts.push(self.format_node(root, false));
+        let root_doc = self.format_node(root, false);
+        let body = if leading.is_empty() {
+            root_doc
+        } else {
+            self.prepend_leading_breaking(&leading, None, root.span.start, root_doc)
+        };
         let trailing = self.take_before(self.source.len());
-        if !trailing.is_empty() {
-            self.push_root_trailing_comments(&mut parts, &trailing, root.span.end);
+        if trailing.is_empty() {
+            return body;
         }
+        let mut parts = vec![body];
+        self.push_root_trailing_comments(&mut parts, &trailing, root.span.end);
         Doc::concat(parts)
     }
 
@@ -253,7 +256,8 @@ impl<'src> Formatter<'src> {
         let mut prev_single_block = false;
         for (idx, &comment) in trailing.iter().enumerate() {
             let on_same_line = same_line(self.source, prev_end, comment.span.start);
-            if on_same_line && (idx == 0 || prev_single_block) {
+            let inline = on_same_line && (idx == 0 || prev_single_block);
+            if inline {
                 parts.push(Doc::text(" "));
             } else {
                 parts.push(Doc::HardLine);
@@ -261,7 +265,7 @@ impl<'src> Formatter<'src> {
                     parts.push(Doc::HardLine);
                 }
             }
-            parts.push(comment_doc(self.source, comment));
+            parts.push(comment_doc_with_mode(self.source, comment, inline));
             prev_end = comment.span.end;
             prev_single_block = is_single_line_block(self.source, comment);
         }
@@ -672,7 +676,13 @@ impl<'src> Formatter<'src> {
                     needs_break = true;
                 }
                 let anchor = (idx > 0).then_some(prev_end);
-                self.push_leading_comments(&mut entries, &leading, anchor, field.span.start);
+                self.push_leading_comments_with_sep(
+                    &mut entries,
+                    &leading,
+                    anchor,
+                    field.span.start,
+                    Doc::Line,
+                );
             }
 
             entries.push(self.format_record_field(field));
@@ -738,30 +748,70 @@ impl<'src> Formatter<'src> {
             return Doc::concat(vec![Doc::text(format!("{name} = ")), value_doc]);
         }
 
-        let mut parts = vec![Doc::text(name)];
-        if before_eq.is_empty() {
-            parts.push(Doc::text(" ="));
-        } else if self.is_inline_leading(&before_eq, eq_pos) {
-            parts.push(Doc::text(" "));
-            self.push_leading_comments(&mut parts, &before_eq, None, eq_pos);
-            parts.push(Doc::text("="));
-        } else {
-            let mut nested = vec![Doc::HardLine];
-            self.push_leading_comments(&mut nested, &before_eq, None, eq_pos);
-            nested.push(Doc::text("="));
-            parts.push(Doc::nest(INDENT_WIDTH, Doc::concat(nested)));
-        }
-
+        let before_eq_multiline =
+            !before_eq.is_empty() && !self.is_inline_leading(&before_eq, eq_pos);
         let rhs_needs_indent = value_has_leading_break
             || (!after_eq.is_empty() && !self.is_inline_leading(&after_eq, field.value.span.start));
 
-        if rhs_needs_indent {
-            let mut rhs = vec![Doc::HardLine];
-            if !after_eq.is_empty() {
-                self.push_leading_comments(&mut rhs, &after_eq, None, field.value.span.start);
+        if before_eq_multiline {
+            let mut nested = vec![Doc::HardLine];
+            self.push_leading_comments_with_sep(
+                &mut nested,
+                &before_eq,
+                None,
+                eq_pos,
+                Doc::HardLine,
+            );
+            nested.push(Doc::text("="));
+            if rhs_needs_indent {
+                nested.push(Doc::HardLine);
+                if after_eq.is_empty() {
+                    nested.push(value_doc);
+                } else {
+                    nested.push(self.prepend_leading_breaking(
+                        &after_eq,
+                        None,
+                        field.value.span.start,
+                        value_doc,
+                    ));
+                }
+            } else {
+                nested.push(Doc::text(" "));
+                if !after_eq.is_empty() {
+                    self.push_leading_comments(
+                        &mut nested,
+                        &after_eq,
+                        None,
+                        field.value.span.start,
+                    );
+                }
+                nested.push(value_doc);
             }
-            rhs.push(value_doc);
-            parts.push(Doc::nest(INDENT_WIDTH, Doc::concat(rhs)));
+            return Doc::concat(vec![
+                Doc::text(name),
+                Doc::nest(INDENT_WIDTH, Doc::concat(nested)),
+            ]);
+        }
+
+        let mut parts = vec![Doc::text(name)];
+        if before_eq.is_empty() {
+            parts.push(Doc::text(" ="));
+        } else {
+            parts.push(Doc::text(" "));
+            self.push_leading_comments(&mut parts, &before_eq, None, eq_pos);
+            parts.push(Doc::text("="));
+        }
+
+        if rhs_needs_indent {
+            let rhs_body = if after_eq.is_empty() {
+                value_doc
+            } else {
+                self.prepend_leading_breaking(&after_eq, None, field.value.span.start, value_doc)
+            };
+            parts.push(Doc::nest(
+                INDENT_WIDTH,
+                Doc::concat(vec![Doc::HardLine, rhs_body]),
+            ));
         } else {
             parts.push(Doc::text(" "));
             if !after_eq.is_empty() {
@@ -992,26 +1042,27 @@ impl<'src> Formatter<'src> {
             return body;
         }
         let post_needs_parens = self.has_trailing_line_break(post);
-        let mut parts = Vec::new();
-        if !pre.is_empty() {
-            self.push_leading_comments(&mut parts, pre, None, body_start);
-        }
-        parts.push(body);
-        if !post.is_empty() {
+        let body_with_post = if post.is_empty() {
+            body
+        } else {
+            let mut parts = vec![body];
             self.push_inline_or_eol_comments(&mut parts, post);
-        }
+            Doc::concat(parts)
+        };
+        let combined = if pre.is_empty() {
+            body_with_post
+        } else {
+            self.prepend_leading_breaking(pre, None, body_start, body_with_post)
+        };
         if post_needs_parens {
             Doc::concat(vec![
                 Doc::text("("),
-                Doc::nest(
-                    INDENT_WIDTH,
-                    Doc::concat(vec![Doc::HardLine, Doc::concat(parts)]),
-                ),
+                Doc::nest(INDENT_WIDTH, Doc::concat(vec![Doc::HardLine, combined])),
                 Doc::HardLine,
                 Doc::text(")"),
             ])
         } else {
-            Doc::concat(parts)
+            combined
         }
     }
 
@@ -1024,12 +1075,84 @@ impl<'src> Formatter<'src> {
                 .is_some_and(|c| same_line(self.source, c.span.end, target_start))
     }
 
+    fn prepend_leading_breaking(
+        &self,
+        comments: &[Comment],
+        prev_anchor: Option<usize>,
+        target_start: usize,
+        target: Doc,
+    ) -> Doc {
+        let last_inline = comments.last().is_some_and(|&c| {
+            is_single_line_block(self.source, c) && same_line(self.source, c.span.end, target_start)
+        });
+        if !last_inline {
+            let mut parts = Vec::new();
+            self.push_leading_comments(&mut parts, comments, prev_anchor, target_start);
+            parts.push(target);
+            return Doc::concat(parts);
+        }
+
+        let mut run_start = comments.len() - 1;
+        while run_start > 0 {
+            let prev = comments[run_start - 1];
+            let curr = comments[run_start];
+            if is_single_line_block(self.source, prev)
+                && same_line(self.source, prev.span.end, curr.span.start)
+            {
+                run_start -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut parts = Vec::new();
+        if run_start > 0 {
+            let prefix = &comments[..run_start];
+            let inline_start = comments[run_start].span.start;
+            self.push_leading_comments(&mut parts, prefix, prev_anchor, inline_start);
+        } else if let Some(prev) = prev_anchor
+            && has_blank_line(self.source, prev, comments[0].span.start)
+        {
+            parts.push(Doc::HardLine);
+        }
+
+        let inline_run = &comments[run_start..];
+        let mut group_parts = Vec::with_capacity(inline_run.len() * 2 + 1);
+        for (idx, &c) in inline_run.iter().enumerate() {
+            if idx > 0 {
+                group_parts.push(Doc::text(" "));
+            }
+            group_parts.push(comment_doc(self.source, c));
+        }
+        group_parts.push(Doc::Line);
+        group_parts.push(target);
+        parts.push(Doc::group(Doc::concat(group_parts)));
+        Doc::concat(parts)
+    }
+
     fn push_leading_comments(
         &self,
         parts: &mut Vec<Doc>,
         comments: &[Comment],
         prev_anchor: Option<usize>,
         target_start: usize,
+    ) {
+        self.push_leading_comments_with_sep(
+            parts,
+            comments,
+            prev_anchor,
+            target_start,
+            Doc::text(" "),
+        );
+    }
+
+    fn push_leading_comments_with_sep(
+        &self,
+        parts: &mut Vec<Doc>,
+        comments: &[Comment],
+        prev_anchor: Option<usize>,
+        target_start: usize,
+        inline_sep: Doc,
     ) {
         for (idx, &c) in comments.iter().enumerate() {
             if idx == 0 {
@@ -1058,7 +1181,7 @@ impl<'src> Formatter<'src> {
             if is_single_line_block(self.source, last)
                 && same_line(self.source, last.span.end, target_start)
             {
-                parts.push(Doc::text(" "));
+                parts.push(inline_sep);
             } else {
                 parts.push(Doc::HardLine);
                 if has_blank_line(self.source, last.span.end, target_start) {

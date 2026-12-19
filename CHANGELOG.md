@@ -38,15 +38,17 @@ documented in this file.
   - `fln-ast` is `#![no_std]` + `alloc` under `default-features = false` (default `std` feature
     retains full `std::error::Error` impls).
 - **Line indexing & rustc-style diagnostics (`fln-ast`, `fln`)**:
-  - Added `LineIndex`, `LineCol`, `render_diagnostic`, and `.render(...)` methods on `ParseError`,
-    `DecodeError`, `DecodeErrors`, `Error`, `Errors`, and `SerdeError` producing `file:line:col`
-    source snippets with `^^^` carets and expected-token notes.
+  - Added `LineIndex`, `LineCol`, `render_diagnostic`, `render_diagnostic_with_index`, and
+    `.render(...)` / `.render_with_index(...)` methods on `ParseError`, `DecodeError`,
+    `DecodeErrors`, `Error`, `Errors`, and `SerdeError` producing `file:line:col` source snippets
+    with `^^^` carets and expected-token notes.
 - **AST ergonomics (`fln-ast`)**:
   - Added typed accessors (`is_unit`, `as_bool`, `as_int`, `as_bigint`, `as_float`, `as_char`,
-    `as_str`, `as_tuple`, `as_list`, `as_record`, `as_constructor`, `get`) and consuming helpers on
-    `Value` and `SpannedValue`, `Display` and `Hash` on `SpannedValue`, iterative `Drop` on
-    `Value`/`SpannedValue`/`Doc`, and `pretty_spanned_with_header` / `try_pretty_with_header` /
-    `try_pretty_spanned_with_header`.
+    `as_str`, `as_tuple`, `as_list`, `as_record`, `as_constructor`, `get`) and consuming helpers
+    (`into_*`, including `into_bigint`) on `Value` and `SpannedValue`, `Display` and `Hash` on
+    `SpannedValue`, iterative `Drop` on `Value`/`SpannedValue`/`Doc`, iterative
+    `SpannedValue::to_value` / `into_value`, and `pretty_spanned_with_header` /
+    `try_pretty_with_header` / `try_pretty_spanned_with_header`.
 - **Codec & `serde` parity (`fln`)**:
   - Added `ToFln` for `Spanned<T>` and `SpannedValue` (allowing simultaneous
     `#[derive(ToFln, FromSpannedFln)]` on spanned structs).
@@ -61,7 +63,8 @@ documented in this file.
 - **Fallible & spanned recursion schemes (`fln::functor`)**:
   - Added `try_cata`, `try_cata_owned`, `try_para`, `try_ana`, `try_hylo`, plus `SpannedValueF`,
     `SpannedValueKindF`, `SpannedFieldF`, `project_spanned_ref`, `cata_spanned`,
-    `try_cata_spanned`, `para_spanned`, and `try_para_spanned`.
+    `try_cata_spanned`, `para_spanned`, and `try_para_spanned` (all implemented iteratively to
+    handle arbitrarily deep ASTs without stack overflow).
 - **Testing, fuzzing, and CI/release automation**:
   - Added `trybuild` UI compile-fail tests (`crates/fln/tests/macro_ui.rs`) and `derive.rs`
     integration suite covering `fln-macros` error branches and edge cases.

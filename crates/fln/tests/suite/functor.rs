@@ -222,3 +222,73 @@ fn fallible_schemes_and_spanned_value_f() {
     });
     assert_eq!(&src[para_err.expect_err("char err").range()], "'x'");
 }
+
+#[test]
+fn recursion_schemes_handle_deep_nesting_iteratively() {
+    const DEPTH: usize = 15_000;
+
+    let deep = ana(DEPTH, &mut |n| {
+        if n == 0 {
+            ValueF::Int(1)
+        } else {
+            ValueF::List(vec![n - 1])
+        }
+    });
+
+    let count_ref: usize = cata(&deep, &mut |layer| match layer {
+        ValueF::Int(_) => 1,
+        ValueF::List(xs) => 1 + xs.into_iter().sum::<usize>(),
+        _ => 0,
+    });
+    assert_eq!(count_ref, DEPTH + 1);
+
+    let count_para: usize = para(&deep, &mut |layer| match layer {
+        ValueF::Int(_) => 1,
+        ValueF::List(xs) => 1 + xs.into_iter().map(|(_, c)| c).sum::<usize>(),
+        _ => 0,
+    });
+    assert_eq!(count_para, DEPTH + 1);
+
+    let count_owned: usize = cata_owned(deep, &mut |layer| match layer {
+        ValueF::Int(_) => 1,
+        ValueF::List(xs) => 1 + xs.into_iter().sum::<usize>(),
+        _ => 0,
+    });
+    assert_eq!(count_owned, DEPTH + 1);
+
+    let count_hylo: usize = hylo(
+        DEPTH,
+        &mut |n| {
+            if n == 0 {
+                ValueF::Int(1)
+            } else {
+                ValueF::List(vec![n - 1])
+            }
+        },
+        &mut |layer| match layer {
+            ValueF::Int(_) => 1,
+            ValueF::List(xs) => 1 + xs.into_iter().sum::<usize>(),
+            _ => 0,
+        },
+    );
+    assert_eq!(count_hylo, DEPTH + 1);
+
+    let mut deep_sp = fln::SpannedValue::new(fln::SpannedValueKind::Unit, Span::new(0, 2));
+    for _ in 0..DEPTH {
+        deep_sp =
+            fln::SpannedValue::new(fln::SpannedValueKind::List(vec![deep_sp]), Span::new(0, 2));
+    }
+    let sp_cata: usize = cata_spanned(&deep_sp, &mut |layer| match layer.kind {
+        SpannedValueKindF::Unit => 1,
+        SpannedValueKindF::List(xs) => 1 + xs.into_iter().sum::<usize>(),
+        _ => 0,
+    });
+    assert_eq!(sp_cata, DEPTH + 1);
+
+    let sp_para: usize = para_spanned(&deep_sp, &mut |layer| match layer.kind {
+        SpannedValueKindF::Unit => 1,
+        SpannedValueKindF::List(xs) => 1 + xs.into_iter().map(|(_, c)| c).sum::<usize>(),
+        _ => 0,
+    });
+    assert_eq!(sp_para, DEPTH + 1);
+}

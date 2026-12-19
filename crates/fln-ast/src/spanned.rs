@@ -366,10 +366,13 @@ impl SpannedValue {
     }
 
     /// Looks up a [`SpannedField`] by name if this value is [`SpannedValueKind::Record`].
+    ///
+    /// If a manually constructed record contains duplicate keys, returns the last
+    /// matching field to agree with [`SpannedValue::to_value`].
     pub fn field(&self, name: &str) -> Option<&SpannedField> {
         self.as_record()?
             .iter()
-            .find(|field| field.name.get_ref() == name)
+            .rfind(|field| field.name.get_ref() == name)
     }
 
     /// Looks up a record field's value by name if this value is [`SpannedValueKind::Record`].
@@ -389,58 +392,341 @@ impl SpannedValue {
         mem::replace(&mut self.kind, SpannedValueKind::Unit)
     }
 
-    /// Converts this spanned tree into an unspanned [`Value`].
-    pub fn into_value(mut self) -> Value {
-        let kind = mem::replace(&mut self.kind, SpannedValueKind::Unit);
-        match kind {
-            SpannedValueKind::Unit => Value::Unit,
-            SpannedValueKind::Bool(b) => Value::Bool(b),
-            SpannedValueKind::Int { value, .. } => Value::Int(value),
-            SpannedValueKind::BigInt { value, .. } => Value::BigInt(value),
-            SpannedValueKind::Float { value, .. } => Value::Float(value),
-            SpannedValueKind::Char { value, .. } => Value::Char(value),
-            SpannedValueKind::String { value, .. } => Value::String(value),
-            SpannedValueKind::Tuple(items) => {
-                Value::Tuple(items.into_iter().map(Self::into_value).collect())
+    /// Converts this spanned tree into an unspanned [`Value`] iteratively
+    /// (safe for arbitrarily deep ASTs).
+    pub fn into_value(self) -> Value {
+        let mut stack: Vec<IntoFrame> = Vec::new();
+        let mut current = Some(self);
+        let mut finished: Option<Value> = None;
+
+        loop {
+            if let Some(node) = current.take() {
+                finished = push_into_node(node, &mut stack);
             }
-            SpannedValueKind::List(items) => {
-                Value::List(items.into_iter().map(Self::into_value).collect())
+            if let Some(val) = finished.take() {
+                let Some(top) = stack.last_mut() else {
+                    return val;
+                };
+                top.push_child(val);
             }
-            SpannedValueKind::Record(fields) => {
-                let mut map = BTreeMap::new();
-                for field in fields {
-                    map.insert(field.name.into_inner(), field.value.into_value());
-                }
-                Value::Record(map)
+            match advance_into_stack(&mut stack) {
+                IntoStep::Descend(next) => current = Some(next),
+                IntoStep::Finished(val) => finished = Some(val),
             }
-            SpannedValueKind::Constructor(con) => Value::Constructor(con.into_constructor()),
         }
     }
 
-    /// Clones this spanned tree into an unspanned [`Value`].
+    /// Clones this spanned tree into an unspanned [`Value`] iteratively
+    /// (safe for arbitrarily deep ASTs).
     pub fn to_value(&self) -> Value {
-        match &self.kind {
-            SpannedValueKind::Unit => Value::Unit,
-            SpannedValueKind::Bool(b) => Value::Bool(*b),
-            SpannedValueKind::Int { value, .. } => Value::Int(*value),
-            SpannedValueKind::BigInt { value, .. } => Value::BigInt(value.clone()),
-            SpannedValueKind::Float { value, .. } => Value::Float(*value),
-            SpannedValueKind::Char { value, .. } => Value::Char(*value),
-            SpannedValueKind::String { value, .. } => Value::String(value.clone()),
-            SpannedValueKind::Tuple(items) => {
-                Value::Tuple(items.iter().map(Self::to_value).collect())
+        let mut stack: Vec<RefFrame<'_>> = Vec::new();
+        let mut current = Some(self);
+        let mut finished: Option<Value> = None;
+
+        loop {
+            if let Some(node) = current.take() {
+                finished = push_ref_node(node, &mut stack);
             }
-            SpannedValueKind::List(items) => {
-                Value::List(items.iter().map(Self::to_value).collect())
+            if let Some(val) = finished.take() {
+                let Some(top) = stack.last_mut() else {
+                    return val;
+                };
+                top.push_child(val);
             }
-            SpannedValueKind::Record(fields) => {
-                let mut map = BTreeMap::new();
-                for field in fields {
-                    map.insert(field.name.get_ref().clone(), field.value.to_value());
+            match advance_ref_stack(&mut stack) {
+                RefStep::Descend(next) => current = Some(next),
+                RefStep::Finished(val) => finished = Some(val),
+            }
+        }
+    }
+}
+
+enum IntoFrame {
+    Tuple {
+        remaining: Vec<SpannedValue>,
+        built: Vec<Value>,
+    },
+    List {
+        remaining: Vec<SpannedValue>,
+        built: Vec<Value>,
+    },
+    Record {
+        remaining: Vec<SpannedField>,
+        built: BTreeMap<String, Value>,
+        pending_key: Option<String>,
+    },
+    Constructor {
+        path: Vec<String>,
+        name: String,
+        remaining: Vec<SpannedValue>,
+        built: Vec<Value>,
+    },
+}
+
+enum IntoStep {
+    Descend(SpannedValue),
+    Finished(Value),
+}
+
+impl IntoFrame {
+    fn push_child(&mut self, val: Value) {
+        match self {
+            Self::Tuple { built, .. }
+            | Self::List { built, .. }
+            | Self::Constructor { built, .. } => built.push(val),
+            Self::Record {
+                built, pending_key, ..
+            } => {
+                if let Some(key) = pending_key.take() {
+                    built.insert(key, val);
                 }
-                Value::Record(map)
             }
-            SpannedValueKind::Constructor(con) => Value::Constructor(con.to_constructor()),
+        }
+    }
+}
+
+fn push_into_node(node: SpannedValue, stack: &mut Vec<IntoFrame>) -> Option<Value> {
+    let (kind, _) = node.into_parts();
+    match kind {
+        SpannedValueKind::Unit => Some(Value::Unit),
+        SpannedValueKind::Bool(b) => Some(Value::Bool(b)),
+        SpannedValueKind::Int { value, .. } => Some(Value::Int(value)),
+        SpannedValueKind::BigInt { value, .. } => Some(Value::BigInt(value)),
+        SpannedValueKind::Float { value, .. } => Some(Value::Float(value)),
+        SpannedValueKind::Char { value, .. } => Some(Value::Char(value)),
+        SpannedValueKind::String { value, .. } => Some(Value::String(value)),
+        SpannedValueKind::Tuple(mut items) => {
+            let cap = items.len();
+            items.reverse();
+            stack.push(IntoFrame::Tuple {
+                remaining: items,
+                built: Vec::with_capacity(cap),
+            });
+            None
+        }
+        SpannedValueKind::List(mut items) => {
+            let cap = items.len();
+            items.reverse();
+            stack.push(IntoFrame::List {
+                remaining: items,
+                built: Vec::with_capacity(cap),
+            });
+            None
+        }
+        SpannedValueKind::Record(mut fields) => {
+            fields.reverse();
+            stack.push(IntoFrame::Record {
+                remaining: fields,
+                built: BTreeMap::new(),
+                pending_key: None,
+            });
+            None
+        }
+        SpannedValueKind::Constructor(mut con) => {
+            let cap = con.args.len();
+            con.args.reverse();
+            stack.push(IntoFrame::Constructor {
+                path: con.path.into_iter().map(Spanned::into_inner).collect(),
+                name: con.name.into_inner(),
+                remaining: con.args,
+                built: Vec::with_capacity(cap),
+            });
+            None
+        }
+    }
+}
+
+fn advance_into_stack(stack: &mut Vec<IntoFrame>) -> IntoStep {
+    let Some(top) = stack.last_mut() else {
+        unreachable!("conversion must yield a root value");
+    };
+    match top {
+        IntoFrame::Tuple { remaining, .. }
+        | IntoFrame::List { remaining, .. }
+        | IntoFrame::Constructor { remaining, .. } => {
+            if let Some(next) = remaining.pop() {
+                return IntoStep::Descend(next);
+            }
+            let val = match stack.pop().expect("non-empty stack") {
+                IntoFrame::Tuple { built, .. } => Value::Tuple(built),
+                IntoFrame::List { built, .. } => Value::List(built),
+                IntoFrame::Constructor {
+                    path, name, built, ..
+                } => Value::Constructor(Constructor {
+                    path,
+                    name,
+                    args: built,
+                }),
+                IntoFrame::Record { .. } => unreachable!(),
+            };
+            IntoStep::Finished(val)
+        }
+        IntoFrame::Record {
+            remaining,
+            pending_key,
+            ..
+        } => {
+            if let Some(next) = remaining.pop() {
+                *pending_key = Some(next.name.into_inner());
+                return IntoStep::Descend(next.value);
+            }
+            let Some(IntoFrame::Record { built, .. }) = stack.pop() else {
+                unreachable!();
+            };
+            IntoStep::Finished(Value::Record(built))
+        }
+    }
+}
+
+enum RefFrame<'a> {
+    Tuple {
+        items: &'a [SpannedValue],
+        idx: usize,
+        built: Vec<Value>,
+    },
+    List {
+        items: &'a [SpannedValue],
+        idx: usize,
+        built: Vec<Value>,
+    },
+    Record {
+        fields: &'a [SpannedField],
+        idx: usize,
+        built: BTreeMap<String, Value>,
+        pending_key: Option<&'a str>,
+    },
+    Constructor {
+        con: &'a SpannedConstructor,
+        idx: usize,
+        built: Vec<Value>,
+    },
+}
+
+enum RefStep<'a> {
+    Descend(&'a SpannedValue),
+    Finished(Value),
+}
+
+impl RefFrame<'_> {
+    fn push_child(&mut self, val: Value) {
+        match self {
+            Self::Tuple { built, .. }
+            | Self::List { built, .. }
+            | Self::Constructor { built, .. } => built.push(val),
+            Self::Record {
+                built, pending_key, ..
+            } => {
+                if let Some(key) = pending_key.take() {
+                    built.insert(String::from(key), val);
+                }
+            }
+        }
+    }
+}
+
+fn push_ref_node<'a>(node: &'a SpannedValue, stack: &mut Vec<RefFrame<'a>>) -> Option<Value> {
+    match &node.kind {
+        SpannedValueKind::Unit => Some(Value::Unit),
+        SpannedValueKind::Bool(b) => Some(Value::Bool(*b)),
+        SpannedValueKind::Int { value, .. } => Some(Value::Int(*value)),
+        SpannedValueKind::BigInt { value, .. } => Some(Value::BigInt(value.clone())),
+        SpannedValueKind::Float { value, .. } => Some(Value::Float(*value)),
+        SpannedValueKind::Char { value, .. } => Some(Value::Char(*value)),
+        SpannedValueKind::String { value, .. } => Some(Value::String(value.clone())),
+        SpannedValueKind::Tuple(items) => {
+            stack.push(RefFrame::Tuple {
+                items,
+                idx: 0,
+                built: Vec::with_capacity(items.len()),
+            });
+            None
+        }
+        SpannedValueKind::List(items) => {
+            stack.push(RefFrame::List {
+                items,
+                idx: 0,
+                built: Vec::with_capacity(items.len()),
+            });
+            None
+        }
+        SpannedValueKind::Record(fields) => {
+            stack.push(RefFrame::Record {
+                fields,
+                idx: 0,
+                built: BTreeMap::new(),
+                pending_key: None,
+            });
+            None
+        }
+        SpannedValueKind::Constructor(con) => {
+            stack.push(RefFrame::Constructor {
+                con,
+                idx: 0,
+                built: Vec::with_capacity(con.args.len()),
+            });
+            None
+        }
+    }
+}
+
+fn advance_ref_stack<'a>(stack: &mut Vec<RefFrame<'a>>) -> RefStep<'a> {
+    let Some(top) = stack.last_mut() else {
+        unreachable!("conversion must yield a root value");
+    };
+    match top {
+        RefFrame::Tuple { items, idx, .. } => {
+            if *idx < items.len() {
+                let next = &items[*idx];
+                *idx += 1;
+                return RefStep::Descend(next);
+            }
+            let Some(RefFrame::Tuple { built, .. }) = stack.pop() else {
+                unreachable!();
+            };
+            RefStep::Finished(Value::Tuple(built))
+        }
+        RefFrame::List { items, idx, .. } => {
+            if *idx < items.len() {
+                let next = &items[*idx];
+                *idx += 1;
+                return RefStep::Descend(next);
+            }
+            let Some(RefFrame::List { built, .. }) = stack.pop() else {
+                unreachable!();
+            };
+            RefStep::Finished(Value::List(built))
+        }
+        RefFrame::Record {
+            fields,
+            idx,
+            pending_key,
+            ..
+        } => {
+            if *idx < fields.len() {
+                let field = &fields[*idx];
+                *idx += 1;
+                *pending_key = Some(field.name.get_ref().as_str());
+                return RefStep::Descend(&field.value);
+            }
+            let Some(RefFrame::Record { built, .. }) = stack.pop() else {
+                unreachable!();
+            };
+            RefStep::Finished(Value::Record(built))
+        }
+        RefFrame::Constructor { con, idx, .. } => {
+            if *idx < con.args.len() {
+                let next = &con.args[*idx];
+                *idx += 1;
+                return RefStep::Descend(next);
+            }
+            let Some(RefFrame::Constructor { con, built, .. }) = stack.pop() else {
+                unreachable!();
+            };
+            RefStep::Finished(Value::Constructor(Constructor {
+                path: con.path.iter().map(|s| s.get_ref().clone()).collect(),
+                name: con.name.get_ref().clone(),
+                args: built,
+            }))
         }
     }
 }

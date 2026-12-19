@@ -135,6 +135,17 @@ pub trait FlattenFromSpannedFln: Sized {
     /// record to be rejected after all direct and flattened fields are decoded.
     const DENY_UNKNOWN_FIELDS: bool = false;
 
+    /// Whether this flattened decoder consumes all remaining unread fields
+    /// (for example a catch-all map or `SpannedValue`), so structs with
+    /// multiple flattened fields decode concrete flattened structs first.
+    const IS_CATCH_ALL: bool = false;
+
+    /// Returns whether this decoded flattened value expects unknown fields in
+    /// the enclosing record to be rejected.
+    fn deny_unknown_fields(&self) -> bool {
+        Self::DENY_UNKNOWN_FIELDS
+    }
+
     /// Returns `true` if any unread field belonging to `Self` is present in `dec`.
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool;
 
@@ -223,6 +234,7 @@ pub fn with_spanned_qualified_constructor<'a, T>(
                 "unexpected constructor `{}`; expected `{expected_name}`",
                 con.full_name()
             ))
+            .with_expected([format!("constructor `{expected_name}`")])
             .with_span(value.span))
         }
         _ => Err(DecodeError::unexpected_spanned(
@@ -312,10 +324,11 @@ impl<'a> SpannedRecordDecoder<'a> {
     ) -> DecodeResult<Option<&'a SpannedField>> {
         let mut matched: Option<&'a SpannedField> = None;
         let mut dup_err: Option<DecodeError> = None;
+        let mut newly_seen: Vec<&'a str> = Vec::new();
         for field in self.fields {
             let key = field.name.get_ref().as_str();
-            if key == name || aliases.contains(&key) {
-                self.seen.insert(key);
+            if (key == name || aliases.contains(&key)) && !self.seen.contains(key) {
+                newly_seen.push(key);
                 if let Some(prev) = matched {
                     dup_err.get_or_insert_with(|| {
                         DecodeError::new(format!(
@@ -329,6 +342,9 @@ impl<'a> SpannedRecordDecoder<'a> {
                     matched = Some(field);
                 }
             }
+        }
+        for key in newly_seen {
+            self.seen.insert(key);
         }
         if let Some(err) = dup_err {
             return Err(err);
@@ -1020,7 +1036,9 @@ impl FromSpannedFln for BigInt {
 impl FromSpannedFln for f64 {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
         match value.kind {
-            SpannedValueKind::Float { value: f, .. } => Ok(f.into_inner()),
+            SpannedValueKind::Float { value: f, .. } => Float::try_new(f.into_inner())
+                .map(Float::into_inner)
+                .map_err(|e| DecodeError::new(e.to_string()).with_span(value.span)),
             _ => Err(DecodeError::unexpected_spanned(value, "float")),
         }
     }
@@ -1392,10 +1410,14 @@ fn decode_spanned_map_entries<K: FromSpannedFln, V: FromSpannedFln, C: FromItera
                     SpannedValueKind::string(field.name.get_ref().clone()),
                     field.name.span(),
                 );
-                let k = K::parse_spanned_fln(&key_val)
-                    .map_err(|e| e.in_field(field.name.get_ref().clone()))?;
-                let v = V::parse_spanned_fln(&field.value)
-                    .map_err(|e| e.in_field(field.name.get_ref().clone()))?;
+                let k = K::parse_spanned_fln(&key_val).map_err(|e| {
+                    e.with_span_if_missing(field.name.span())
+                        .in_field(field.name.get_ref().clone())
+                })?;
+                let v = V::parse_spanned_fln(&field.value).map_err(|e| {
+                    e.with_span_if_missing(field.value.span)
+                        .in_field(field.name.get_ref().clone())
+                })?;
                 Ok((k, v))
             })
             .collect(),
@@ -1676,7 +1698,12 @@ impl_from_spanned_fln_from_str!(
 // ---------------------------------------------------------------------------
 
 impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Option<T> {
-    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const DENY_UNKNOWN_FIELDS: bool = false;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        self.as_ref().is_some_and(T::deny_unknown_fields)
+    }
 
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -1703,6 +1730,11 @@ impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Option<T> {
 
 impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Box<T> {
     const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        (**self).deny_unknown_fields()
+    }
 
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -1721,6 +1753,11 @@ impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Box<T> {
 
 impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Arc<T> {
     const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        (**self).deny_unknown_fields()
+    }
 
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -1739,6 +1776,11 @@ impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Arc<T> {
 
 impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Rc<T> {
     const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        (**self).deny_unknown_fields()
+    }
 
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -1757,6 +1799,11 @@ impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Rc<T> {
 
 impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Spanned<T> {
     const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+    const IS_CATCH_ALL: bool = T::IS_CATCH_ALL;
+
+    fn deny_unknown_fields(&self) -> bool {
+        self.get_ref().deny_unknown_fields()
+    }
 
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         T::has_any_field(dec)
@@ -1776,6 +1823,8 @@ impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Spanned<T> {
 }
 
 impl<V: FromSpannedFln> FlattenFromSpannedFln for BTreeMap<String, V> {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }
@@ -1821,6 +1870,8 @@ impl<V: FromSpannedFln> FlattenFromSpannedFln for BTreeMap<String, V> {
 }
 
 impl<V: FromSpannedFln, S: BuildHasher + Default> FlattenFromSpannedFln for HashMap<String, V, S> {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }
@@ -1866,6 +1917,8 @@ impl<V: FromSpannedFln, S: BuildHasher + Default> FlattenFromSpannedFln for Hash
 }
 
 impl<V: FromSpannedFln> FlattenFromSpannedFln for BTreeMap<Spanned<String>, V> {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }
@@ -1913,6 +1966,8 @@ impl<V: FromSpannedFln> FlattenFromSpannedFln for BTreeMap<Spanned<String>, V> {
 impl<V: FromSpannedFln, S: BuildHasher + Default> FlattenFromSpannedFln
     for HashMap<Spanned<String>, V, S>
 {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }
@@ -1958,6 +2013,8 @@ impl<V: FromSpannedFln, S: BuildHasher + Default> FlattenFromSpannedFln
 }
 
 impl FlattenFromSpannedFln for SpannedValue {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }
@@ -1970,6 +2027,8 @@ impl FlattenFromSpannedFln for SpannedValue {
 }
 
 impl FlattenFromSpannedFln for Value {
+    const IS_CATCH_ALL: bool = true;
+
     fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
         !dec.remaining_fields().is_empty()
     }

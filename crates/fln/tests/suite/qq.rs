@@ -63,4 +63,15 @@ fn qq_char_trailing_comments_and_multiline_record() {
     // Multi-line `fln_record!` without a leading newline must preserve offside alignment.
     let rec = fln_record!("a = 1\nb = 2 // trailing comment");
     assert_eq!(render_text(&rec), "{ a = 1; b = 2 }");
+
+    // Multi-line constructor applications inside `fln_list!` and `fln_tuple!` use bracket rules.
+    let ml_list = fln_list!("\n  Some\n  42,\n  None\n");
+    assert_eq!(render_text(&ml_list), "[Some 42, None]");
+
+    let ml_tuple = fln_tuple!("\n  Some\n  42,\n  None\n");
+    assert_eq!(render_text(&ml_tuple), "(Some 42, None)");
+
+    // Column-0 elements on new lines still work inside `fln_list!` / `fln_tuple!`.
+    let col0_list = fln_list!("1,\n2");
+    assert_eq!(render_text(&col0_list), "[1, 2]");
 }

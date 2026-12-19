@@ -32,6 +32,34 @@ pub fn render_diagnostic(
     out
 }
 
+/// Formats a diagnostic message reusing a precomputed [`LineIndex`] for `source`.
+///
+/// Prefer this over [`render_diagnostic`] when formatting many diagnostics
+/// against the same document to avoid rebuilding the line index repeatedly.
+pub fn render_diagnostic_with_index(
+    source_name: &str,
+    source: &str,
+    index: &LineIndex,
+    span: Option<Span>,
+    message: &str,
+    expected: &[String],
+) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "error: {message}");
+
+    if let Some(span) = span {
+        render_span_snippet(&mut out, source_name, source, index, span);
+    } else if !source_name.is_empty() {
+        let _ = write!(out, "\n --> {source_name}");
+    }
+
+    if !expected.is_empty() {
+        let _ = write!(out, "\n  = expected: {}", expected.join(", "));
+    }
+
+    out
+}
+
 pub(crate) fn render_span_snippet(
     out: &mut String,
     source_name: &str,

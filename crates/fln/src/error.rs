@@ -24,7 +24,10 @@ use std::fmt;
 use std::slice::Iter as SliceIter;
 use std::vec::IntoIter;
 
-use fln_ast::{ParseError, Span, SpannedValue, Value, render_diagnostic};
+use fln_ast::{
+    LineIndex, ParseError, Span, SpannedValue, Value, render_diagnostic,
+    render_diagnostic_with_index,
+};
 
 /// Result alias returned by [`FromFln`](crate::FromFln),
 /// [`FromSpannedFln`](crate::FromSpannedFln), and AST decoder combinators.
@@ -207,6 +210,25 @@ impl DecodeError {
     /// Formats this decoding error with a highlighted source line snippet when a
     /// [`Span`] is attached, including the structural path and expected labels.
     pub fn render(&self, source_name: &str, source: &str) -> String {
+        let header = self.render_header();
+        render_diagnostic(source_name, source, self.span, &header, &self.expected)
+    }
+
+    /// Formats this decoding error with a highlighted source line snippet using a
+    /// precomputed [`LineIndex`].
+    pub fn render_with_index(&self, source_name: &str, source: &str, index: &LineIndex) -> String {
+        let header = self.render_header();
+        render_diagnostic_with_index(
+            source_name,
+            source,
+            index,
+            self.span,
+            &header,
+            &self.expected,
+        )
+    }
+
+    fn render_header(&self) -> String {
         let mut header = String::new();
         if !self.path.is_empty() {
             header.push_str("at ");
@@ -214,32 +236,31 @@ impl DecodeError {
             header.push_str(": ");
         }
         header.push_str(&self.message);
-        render_diagnostic(source_name, source, self.span, &header, &self.expected)
+        header
     }
 
     /// Combines two failures from an alternative branch.
     ///
-    /// Preserves a deeper inner error (non-empty structural path) over a shallow
-    /// fallback failure, and deduplicates accumulated expected labels.
+    /// Preserves a deeper inner error (longer structural path) over a shallow
+    /// fallback failure, avoids merging expected labels across distinct paths,
+    /// and deduplicates accumulated expected labels on matching paths.
     pub fn combine(mut self, other: Self) -> Self {
         if self.path.len() > other.path.len() {
             return self;
+        }
+        if other.path.len() > self.path.len() || self.path != other.path {
+            return other;
         }
         for label in other.expected {
             if !self.expected.contains(&label) {
                 self.expected.push(label);
             }
         }
-        let path = if other.path.is_empty() {
-            self.path
-        } else {
-            other.path
-        };
         Self {
             message: other.message,
             expected: self.expected,
             span: other.span.or(self.span),
-            path,
+            path: other.path,
         }
     }
 }
@@ -357,9 +378,13 @@ impl DecodeErrors {
 
     /// Formats every contained error with source line snippets, separated by blank lines.
     pub fn render(&self, source_name: &str, source: &str) -> String {
+        if self.errors.is_empty() {
+            return String::new();
+        }
+        let index = LineIndex::new(source);
         self.errors
             .iter()
-            .map(|err| err.render(source_name, source))
+            .map(|err| err.render_with_index(source_name, source, &index))
             .collect::<Vec<_>>()
             .join("\n\n")
     }

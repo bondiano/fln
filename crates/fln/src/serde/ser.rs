@@ -69,9 +69,10 @@ impl ser::Serializer for Serializer {
     }
 
     fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
-        match i128::try_from(v) {
-            Ok(n) => Ok(Value::Int(n)),
-            Err(_) => Ok(Value::BigInt(BigInt::from(v))),
+        if let Ok(n) = u64::try_from(v) {
+            Ok(Value::Int(i128::from(n)))
+        } else {
+            Ok(Value::BigInt(BigInt::from(v)))
         }
     }
 
@@ -159,8 +160,10 @@ impl ser::Serializer for Serializer {
         variant: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
-        let payload = value.serialize(self)?;
-        Ok(wrap_variant_payload(variant, vec![payload]))
+        let payload = value
+            .serialize(self)
+            .map_err(|e| e.in_constructor(variant))?;
+        Ok(wrap_single_variant_payload(variant, payload))
     }
 
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
@@ -315,7 +318,7 @@ impl SerializeTupleVariant for TupleVariantSerializer {
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(wrap_variant_payload(self.variant, self.items))
+        Ok(wrap_tuple_variant_payload(self.variant, self.items))
     }
 }
 
@@ -402,9 +405,9 @@ impl SerializeStructVariant for StructVariantSerializer {
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(wrap_variant_payload(
+        Ok(wrap_single_variant_payload(
             self.variant,
-            vec![Value::Record(self.fields)],
+            Value::Record(self.fields),
         ))
     }
 }
@@ -436,18 +439,7 @@ fn split_qualified_con(variant: &str) -> Option<(Vec<&str>, &str)> {
     Some((parts, name))
 }
 
-fn wrap_variant_payload(variant: &'static str, args: Vec<Value>) -> Value {
-    if is_valid_con(variant) {
-        return Value::constructor(variant, args);
-    }
-    if let Some((path, name)) = split_qualified_con(variant) {
-        return Value::qualified_constructor(path, name, args);
-    }
-    let payload = match args.len() {
-        0 => Value::Unit,
-        1 => args.into_iter().next().expect("single arg"),
-        _ => Value::Tuple(args),
-    };
+fn wrap_non_con_variant(variant: &'static str, payload: Value) -> Value {
     if is_valid_record_field(variant) {
         Value::Record(BTreeMap::from([(variant.to_owned(), payload)]))
     } else {
@@ -459,6 +451,31 @@ fn wrap_variant_payload(variant: &'static str, args: Vec<Value>) -> Value {
             ])])],
         )
     }
+}
+
+fn wrap_single_variant_payload(variant: &'static str, payload: Value) -> Value {
+    if is_valid_con(variant) {
+        return Value::constructor(variant, [payload]);
+    }
+    if let Some((path, name)) = split_qualified_con(variant) {
+        return Value::qualified_constructor(path, name, [payload]);
+    }
+    wrap_non_con_variant(variant, payload)
+}
+
+fn wrap_tuple_variant_payload(variant: &'static str, args: Vec<Value>) -> Value {
+    if is_valid_con(variant) {
+        return Value::constructor(variant, args);
+    }
+    if let Some((path, name)) = split_qualified_con(variant) {
+        return Value::qualified_constructor(path, name, args);
+    }
+    let payload = if args.is_empty() {
+        Value::Unit
+    } else {
+        Value::Tuple(args)
+    };
+    wrap_non_con_variant(variant, payload)
 }
 
 fn entries_to_record_or_map(entries: Vec<(Value, Value)>) -> Value {

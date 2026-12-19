@@ -273,6 +273,14 @@ impl Value {
         mem::replace(self, Self::Unit)
     }
 
+    /// Extracts the inner [`BigInt`] if this value is [`Value::BigInt`].
+    pub fn into_bigint(mut self) -> Option<BigInt> {
+        match &mut self {
+            Self::BigInt(big) => Some(mem::take(big)),
+            _ => None,
+        }
+    }
+
     /// Extracts the inner `String` if this value is [`Value::String`].
     pub fn into_string(mut self) -> Option<String> {
         match &mut self {

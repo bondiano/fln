@@ -25,7 +25,7 @@ pub mod value;
 pub use serde_impl::{BIGINT_NEWTYPE, SPANNED_END, SPANNED_NAME, SPANNED_START, SPANNED_VALUE};
 
 pub use bigint::{BigInt, BigIntError};
-pub use diagnostic::render_diagnostic;
+pub use diagnostic::{render_diagnostic, render_diagnostic_with_index};
 pub use fln_literals::{NumSuffix, StringStyle};
 pub use float::{Float, NonFiniteFloatError};
 pub use format::{

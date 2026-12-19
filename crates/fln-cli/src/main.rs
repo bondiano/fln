@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use fln::serde::{from_spanned_value, to_value};
 use fln::{
-    LayoutOptions, PageWidth, ParseLimits, RenderMode, format_text_with_limits,
+    LayoutOptions, LineIndex, PageWidth, ParseLimits, RenderMode, format_text_with_limits,
     parse_spanned_recover_with_limits, parse_spanned_with_limits, try_pretty_text, try_render_text,
     validate_spanned_renderable,
 };
@@ -79,7 +79,7 @@ impl LimitArgs {
 
 #[derive(Debug, Clone, Copy, Args)]
 struct LayoutArgs {
-    /// Use the 80-column Flick layout preset.
+    /// Use the 100-column Flick layout preset.
     #[arg(long)]
     flick: bool,
     /// Target line width in columns (`0` for unbounded).
@@ -175,21 +175,57 @@ fn main() -> ExitCode {
     }
 }
 
-fn read_source(path: Option<&Path>) -> io::Result<(String, String)> {
+fn read_source(path: Option<&Path>, max_input_size: Option<usize>) -> io::Result<(String, String)> {
     match path {
-        None => read_stdin(),
-        Some(p) if p.as_os_str() == "-" => read_stdin(),
+        None => read_reader("<stdin>", io::stdin().lock(), max_input_size),
+        Some(p) if p.as_os_str() == "-" => {
+            read_reader("<stdin>", io::stdin().lock(), max_input_size)
+        }
         Some(p) => {
-            let content = fs::read_to_string(p)?;
-            Ok((p.display().to_string(), content))
+            let name = p.display().to_string();
+            let file = fs::File::open(p)?;
+            if let Some(limit) = max_input_size
+                && let Ok(meta) = file.metadata()
+                && meta.is_file()
+                && meta.len() > u64::try_from(limit).unwrap_or(u64::MAX)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "input size ({} bytes) exceeds limit of {limit} bytes",
+                        meta.len()
+                    ),
+                ));
+            }
+            read_reader(&name, file, max_input_size)
         }
     }
 }
 
-fn read_stdin() -> io::Result<(String, String)> {
-    let mut buf = String::new();
-    io::stdin().read_to_string(&mut buf)?;
-    Ok(("<stdin>".to_owned(), buf))
+fn read_reader(
+    name: &str,
+    mut reader: impl io::Read,
+    max_input_size: Option<usize>,
+) -> io::Result<(String, String)> {
+    let bytes = if let Some(limit) = max_input_size {
+        let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+        let mut buf = Vec::new();
+        reader.take(cap).read_to_end(&mut buf)?;
+        if buf.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("input size exceeds limit of {limit} bytes"),
+            ));
+        }
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        buf
+    };
+    let text =
+        String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok((name.to_owned(), text))
 }
 
 fn write_stdout(text: &str) -> bool {
@@ -228,7 +264,7 @@ fn format_one(
     options: LayoutOptions,
     limits: ParseLimits,
 ) -> bool {
-    let (name, source) = match read_source(path) {
+    let (name, source) = match read_source(path, Some(limits.max_input_size)) {
         Ok(pair) => pair,
         Err(err) => {
             let label = path.map_or_else(|| "<stdin>".to_owned(), |p| p.display().to_string());
@@ -289,7 +325,7 @@ fn run_check(args: &CheckArgs) -> bool {
 }
 
 fn check_one(path: Option<&Path>, strict_flick: bool, limits: ParseLimits) -> bool {
-    let (name, source) = match read_source(path) {
+    let (name, source) = match read_source(path, Some(limits.max_input_size)) {
         Ok(pair) => pair,
         Err(err) => {
             let label = path.map_or_else(|| "<stdin>".to_owned(), |p| p.display().to_string());
@@ -300,8 +336,9 @@ fn check_one(path: Option<&Path>, strict_flick: bool, limits: ParseLimits) -> bo
 
     let recovered = parse_spanned_recover_with_limits(&name, &source, limits);
     if !recovered.errors.is_empty() {
+        let index = LineIndex::new(&source);
         for err in &recovered.errors {
-            eprintln!("{}", err.render(&source));
+            eprintln!("{}", err.render_with_index(&source, &index));
         }
         return false;
     }
@@ -319,7 +356,7 @@ fn check_one(path: Option<&Path>, strict_flick: bool, limits: ParseLimits) -> bo
 
 fn run_to_json(args: &ToJsonArgs) -> bool {
     let limits = args.limits.to_parse_limits();
-    let (name, source) = match read_source(args.file.as_deref()) {
+    let (name, source) = match read_source(args.file.as_deref(), Some(limits.max_input_size)) {
         Ok(pair) => pair,
         Err(err) => {
             let label = args
@@ -365,7 +402,7 @@ fn run_to_json(args: &ToJsonArgs) -> bool {
 }
 
 fn run_from_json(args: &FromJsonArgs) -> bool {
-    let (name, source) = match read_source(args.file.as_deref()) {
+    let (name, source) = match read_source(args.file.as_deref(), None) {
         Ok(pair) => pair,
         Err(err) => {
             let label = args

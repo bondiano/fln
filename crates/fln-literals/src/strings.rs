@@ -257,9 +257,10 @@ pub fn scan_raw_string_recover(
     mut on_error: impl FnMut(StringError),
 ) -> StringScanOutcome {
     let Some(hashes) = raw_string_hashes(src, start) else {
-        let end = next_char_end(src, start);
+        let clamped_start = start.min(src.len());
+        let end = next_char_end(src, clamped_start);
         on_error(StringError {
-            start,
+            start: clamped_start,
             end,
             kind: StringErrorKind::Unterminated,
         });
@@ -320,9 +321,10 @@ pub fn scan_string_recover(
 ) -> StringScanOutcome {
     let bytes = src.as_bytes();
     if bytes.get(start) != Some(&b'"') {
-        let end = next_char_end(src, start);
+        let clamped_start = start.min(src.len());
+        let end = next_char_end(src, clamped_start);
         on_error(StringError {
-            start,
+            start: clamped_start,
             end,
             kind: StringErrorKind::Unterminated,
         });
@@ -381,9 +383,10 @@ pub fn scan_string_continuation_recover(
     mut on_error: impl FnMut(StringError),
 ) -> StringScanOutcome {
     if src.as_bytes().get(start) != Some(&b'}') {
-        let end = next_char_end(src, start);
+        let clamped_start = start.min(src.len());
+        let end = next_char_end(src, clamped_start);
         on_error(StringError {
-            start,
+            start: clamped_start,
             end,
             kind: StringErrorKind::Unterminated,
         });
@@ -621,7 +624,7 @@ fn scan_escape_recover(src: &str, start: usize, on_error: &mut impl FnMut(String
         b'\n' | b'\r' => {
             on_error(StringError {
                 start,
-                end: pos.max(start + 2).min(src.len()),
+                end: pos,
                 kind: StringErrorKind::UnknownEscape,
             });
             pos
@@ -667,6 +670,43 @@ fn strip_raw_delimiters<'a>(raw_token: &'a str, rest: &str) -> (&'a str, usize, 
     (&raw_token[open_len..body_end], open_len, body_end)
 }
 
+#[inline]
+fn has_odd_trailing_backslashes(bytes: &[u8]) -> bool {
+    let mut count = 0_usize;
+    let mut i = bytes.len();
+    while i > 0 && bytes[i - 1] == b'\\' {
+        count += 1;
+        i -= 1;
+    }
+    count % 2 == 1
+}
+
+#[inline]
+fn standard_body_bounds(raw_token: &str) -> (usize, usize) {
+    let body_start = usize::from(raw_token.starts_with('"'));
+    let body_end = if raw_token.len() > body_start
+        && raw_token.ends_with('"')
+        && !has_odd_trailing_backslashes(&raw_token.as_bytes()[body_start..raw_token.len() - 1])
+    {
+        raw_token.len() - 1
+    } else {
+        raw_token.len()
+    };
+    (body_start, body_end)
+}
+
+#[inline]
+fn multiline_body_end(raw_token: &str) -> usize {
+    if raw_token.len() >= 6
+        && raw_token.ends_with("\"\"\"")
+        && !has_odd_trailing_backslashes(&raw_token.as_bytes()[3..raw_token.len() - 3])
+    {
+        raw_token.len() - 3
+    } else {
+        raw_token.len()
+    }
+}
+
 /// Decodes a complete Flick string token (`"..."`, `r#"..."#`, or `"""..."""`)
 /// into its runtime `String` value.
 ///
@@ -684,8 +724,9 @@ pub fn decode_string(raw_token: &str) -> String {
             body.to_owned()
         };
     }
-    if let Some(body) = raw_token.strip_prefix("\"\"\"") {
-        let body = body.strip_suffix("\"\"\"").unwrap_or(body);
+    if raw_token.starts_with("\"\"\"") {
+        let body_end = multiline_body_end(raw_token);
+        let body = &raw_token[3..body_end];
         let dedented = if body.as_bytes().contains(&b'\r') {
             dedent(&body.replace("\r\n", "\n"))
         } else {
@@ -697,8 +738,8 @@ pub fn decode_string(raw_token: &str) -> String {
             dedented
         };
     }
-    let body = raw_token.strip_prefix('"').unwrap_or(raw_token);
-    unescape_str(body.strip_suffix('"').unwrap_or(body))
+    let (body_start, body_end) = standard_body_bounds(raw_token);
+    unescape_str(&raw_token[body_start..body_end])
 }
 
 /// Decodes a Flick string token while recording exact mappings between decoded
@@ -714,12 +755,7 @@ pub fn decode_string_mapped(raw_token: &str) -> DecodedStringMap {
     if raw_token.starts_with("\"\"\"") {
         return decode_multiline_mapped(raw_token);
     }
-    let body_start = usize::from(raw_token.starts_with('"'));
-    let body_end = if raw_token.len() > body_start && raw_token.ends_with('"') {
-        raw_token.len() - 1
-    } else {
-        raw_token.len()
-    };
+    let (body_start, body_end) = standard_body_bounds(raw_token);
     let body = &raw_token[body_start..body_end];
     let mut text = String::with_capacity(body.len());
     let mut units = Vec::with_capacity(body.len());
@@ -782,11 +818,7 @@ fn decode_raw_mapped(raw_token: &str, rest: &str) -> DecodedStringMap {
 
 fn decode_multiline_mapped(raw_token: &str) -> DecodedStringMap {
     let mut body_start = 3_usize;
-    let body_end = if raw_token.len() >= 6 && raw_token.ends_with("\"\"\"") {
-        raw_token.len() - 3
-    } else {
-        raw_token.len()
-    };
+    let body_end = multiline_body_end(raw_token);
     let mut body = &raw_token[body_start..body_end];
     if let Some(rest) = body.strip_prefix("\r\n") {
         body_start += 2;
@@ -953,7 +985,7 @@ fn push_unescaped_mapped(body: &str, base: usize, out: &mut String, units: &mut 
                     out.push_str("\\u");
                 }
             }
-            b'\n' => {
+            b'\n' | b'\r' => {
                 out.push('\\');
             }
             b if b < 0x80 => {
@@ -1035,7 +1067,7 @@ pub fn unescape_str(body: &str) -> String {
                     None => out.push_str("\\u"),
                 }
             }
-            b'\n' => {
+            b'\n' | b'\r' => {
                 out.push('\\');
             }
             b if b < 0x80 => {
@@ -1460,6 +1492,51 @@ mod tests {
         for bad in [r#""\u{+41}""#, r#""\u{0000041}""#] {
             assert_eq!(decode_string(bad), decode_string_mapped(bad).text, "{bad}");
             assert_ne!(decode_string(bad), "A", "{bad}");
+        }
+
+        // Unterminated strings ending in escaped quotes keep their literal quotes.
+        let unterminated_escaped = "\"a\\\"";
+        assert_eq!(decode_string(unterminated_escaped), "a\"");
+        assert_eq!(
+            decode_string_mapped(unterminated_escaped).text,
+            decode_string(unterminated_escaped)
+        );
+        let closed_escaped_backslash = "\"a\\\\\"";
+        assert_eq!(decode_string(closed_escaped_backslash), "a\\");
+        let unterminated_ml = "\"\"\"\nfoo\\\"\"\"";
+        assert_eq!(
+            decode_string_mapped(unterminated_ml).text,
+            decode_string(unterminated_ml)
+        );
+        assert!(decode_string(unterminated_ml).ends_with("\"\"\""));
+
+        // `\` followed by `\r\n` keeps error spans inside the token and matches `\n` decoding.
+        let crlf_esc = "\"\\\r\n\"";
+        let mut errs = Vec::new();
+        let StringScanOutcome::Closed { end, .. } =
+            scan_string_recover(crlf_esc, 0, InterpolationMode::Reject, |e| errs.push(e))
+        else {
+            panic!("expected closed");
+        };
+        for err in &errs {
+            assert!(err.start <= err.end, "{err:?}");
+            assert!(err.end <= end, "error span exceeded token end: {err:?}");
+            assert!(crlf_esc.is_char_boundary(err.start));
+            assert!(crlf_esc.is_char_boundary(err.end));
+        }
+        assert_eq!(unescape_str("a\\\rb"), "a\\\rb");
+        assert_eq!(
+            decode_string_mapped("\"a\\\rb\"").text,
+            decode_string("\"a\\\rb\"")
+        );
+
+        // Out-of-bounds start offsets must never produce inverted `start > end` spans.
+        let mut oob_errs = Vec::new();
+        let _ = scan_string_recover("abc", 100, InterpolationMode::Reject, |e| oob_errs.push(e));
+        let _ = scan_raw_string_recover("abc", 100, |e| oob_errs.push(e));
+        let _ = scan_string_continuation_recover("abc", 100, |e| oob_errs.push(e));
+        for err in &oob_errs {
+            assert!(err.start <= err.end, "inverted OOB span: {err:?}");
         }
     }
 }

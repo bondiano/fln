@@ -29,7 +29,7 @@ use fln_literals::{
 };
 
 use crate::bigint::BigInt;
-use crate::diagnostic::render_diagnostic;
+use crate::diagnostic::{render_diagnostic, render_diagnostic_with_index};
 use crate::float::Float;
 use crate::format::Comment;
 use crate::span::{LineIndex, Span, Spanned};
@@ -155,6 +155,19 @@ impl ParseError {
             &self.expected,
         )
     }
+
+    /// Formats this parse error with a highlighted source line snippet using a
+    /// precomputed [`LineIndex`].
+    pub fn render_with_index(&self, source: &str, index: &LineIndex) -> String {
+        render_diagnostic_with_index(
+            &self.source_name,
+            source,
+            index,
+            Some(self.span),
+            &self.message,
+            &self.expected,
+        )
+    }
 }
 
 impl fmt::Display for ParseError {
@@ -272,23 +285,22 @@ pub fn parse_list_body(source_name: &str, source: &str) -> Result<Value, ParseEr
     let mut parser = Parser::new(source_name, source);
     parser.ensure_lexed()?;
     let mut items = Vec::new();
+    parser.ctx.push(Ctx::Bracket);
     while parser.raw().kind != TokKind::Eof {
         if items.len() >= parser.limits.max_collection_len {
             let span = parser.raw().span();
             return Err(parser.collection_limit_error(span, "list"));
         }
-        let col = parser.raw().col;
-        parser.ctx.push(Ctx::Aligned { col });
         parser.sep_taken = Some(parser.pos);
-        let item = parser.parse_value_inner();
-        parser.ctx.pop();
-        items.push(item?.into_value());
+        let item = parser.parse_value_inner()?;
+        items.push(item.into_value());
         if parser.raw().kind == TokKind::Comma {
             parser.pos += 1;
         } else {
             break;
         }
     }
+    parser.ctx.pop();
     if parser.raw().kind != TokKind::Eof {
         let tok = parser.raw();
         return Err(parser.error_at_span(
@@ -307,17 +319,15 @@ pub fn parse_tuple_body(source_name: &str, source: &str) -> Result<Value, ParseE
     parser.ensure_lexed()?;
     let mut items = Vec::new();
     let mut had_comma = false;
+    parser.ctx.push(Ctx::Bracket);
     while parser.raw().kind != TokKind::Eof {
         if items.len() >= parser.limits.max_collection_len {
             let span = parser.raw().span();
             return Err(parser.collection_limit_error(span, "tuple"));
         }
-        let col = parser.raw().col;
-        parser.ctx.push(Ctx::Aligned { col });
         parser.sep_taken = Some(parser.pos);
-        let item = parser.parse_value_inner();
-        parser.ctx.pop();
-        items.push(item?.into_value());
+        let item = parser.parse_value_inner()?;
+        items.push(item.into_value());
         if parser.raw().kind == TokKind::Comma {
             had_comma = true;
             parser.pos += 1;
@@ -325,6 +335,7 @@ pub fn parse_tuple_body(source_name: &str, source: &str) -> Result<Value, ParseE
             break;
         }
     }
+    parser.ctx.pop();
     if parser.raw().kind != TokKind::Eof {
         let tok = parser.raw();
         return Err(parser.error_at_span(
@@ -955,6 +966,14 @@ impl<'src> Parser<'src> {
         let opener = self.raw();
         self.bump_node(opener.span())?;
         self.pos += 1;
+        if self.raw().kind == TokKind::RBracket {
+            let close = self.raw();
+            self.pos += 1;
+            return Ok(SpannedValue::new(
+                SpannedValueKind::List(Vec::new()),
+                Span::new(opener.start, close.end),
+            ));
+        }
         self.enter(opener.span())?;
         self.ctx.push(Ctx::Bracket);
         let result = self.parse_list_contents(opener);
@@ -1755,11 +1774,10 @@ fn lex_block_comment(
     comments: Option<&mut Vec<Comment>>,
     errors: &mut Vec<ParseError>,
 ) -> usize {
-    let start_line = cur.line;
-    let start_col = cur.col;
+    let mut err_cur = TokenErrCursor::new(cur.input, pos, cur.line, cur.col);
     let len = cur.input.len();
     let end = scan_block_comment_recover(cur.input, pos, |err| {
-        let (err_line, err_col) = offset_line_col(cur.input, pos, start_line, start_col, err.start);
+        let (err_line, err_col) = err_cur.line_col(err.start);
         errors.push(make_error_at(
             cur.source_name,
             Span::new(err.start, (err.start + 2).min(len)),
@@ -1924,8 +1942,9 @@ fn scan_char_or_error(
     tok_col: u32,
     errors: &mut Vec<ParseError>,
 ) -> (usize, TokKind, bool) {
+    let mut err_cur = TokenErrCursor::new(input, start, tok_line, tok_col);
     if let Some(end) = scan_char_recover(input, start, |err| {
-        let (err_line, err_col) = offset_line_col(input, start, tok_line, tok_col, err.start);
+        let (err_line, err_col) = err_cur.line_col(err.start);
         errors.push(make_error_at(
             source_name,
             Span::new(err.start, err.end),
@@ -1981,9 +2000,9 @@ fn scan_token_recover(
         b'=' => (start + 1, TokKind::Eq, true),
         b'-' => (start + 1, TokKind::Minus, true),
         b'.' if bytes.get(start + 1).is_some_and(u8::is_ascii_digit) => {
+            let mut err_cur = TokenErrCursor::new(input, start, tok_line, tok_col);
             let scanned = scan_number_recover(input, start, |err| {
-                let (err_line, err_col) =
-                    offset_line_col(input, start, tok_line, tok_col, err.start);
+                let (err_line, err_col) = err_cur.line_col(err.start);
                 errors.push(make_error_at(
                     source_name,
                     Span::new(err.start, err.end),
@@ -1997,9 +2016,9 @@ fn scan_token_recover(
         }
         b'.' => (start + 1, TokKind::Dot, true),
         b'0'..=b'9' => {
+            let mut err_cur = TokenErrCursor::new(input, start, tok_line, tok_col);
             let scanned = scan_number_recover(input, start, |err| {
-                let (err_line, err_col) =
-                    offset_line_col(input, start, tok_line, tok_col, err.start);
+                let (err_line, err_col) = err_cur.line_col(err.start);
                 errors.push(make_error_at(
                     source_name,
                     Span::new(err.start, err.end),
@@ -2012,27 +2031,29 @@ fn scan_token_recover(
             (scanned.end, TokKind::Number(scanned.kind), true)
         }
         b'\'' => scan_char_or_error(source_name, input, start, tok_line, tok_col, errors),
-        b'"' => scan_string_outcome(scan_string_recover(
-            input,
-            start,
-            InterpolationMode::Reject,
-            |err| {
-                let (err_line, err_col) =
-                    offset_line_col(input, start, tok_line, tok_col, err.start);
-                errors.push(make_error_at(
-                    source_name,
-                    Span::new(err.start, err.end),
-                    err_line,
-                    err_col,
-                    err.to_string(),
-                    vec!["valid string literal".to_owned()],
-                ));
-            },
-        )),
+        b'"' => {
+            let mut err_cur = TokenErrCursor::new(input, start, tok_line, tok_col);
+            scan_string_outcome(scan_string_recover(
+                input,
+                start,
+                InterpolationMode::Reject,
+                |err| {
+                    let (err_line, err_col) = err_cur.line_col(err.start);
+                    errors.push(make_error_at(
+                        source_name,
+                        Span::new(err.start, err.end),
+                        err_line,
+                        err_col,
+                        err.to_string(),
+                        vec!["valid string literal".to_owned()],
+                    ));
+                },
+            ))
+        }
         b'r' if raw_string_hashes(input, start).is_some() => {
+            let mut err_cur = TokenErrCursor::new(input, start, tok_line, tok_col);
             scan_string_outcome(scan_raw_string_recover(input, start, |err| {
-                let (err_line, err_col) =
-                    offset_line_col(input, start, tok_line, tok_col, err.start);
+                let (err_line, err_col) = err_cur.line_col(err.start);
                 errors.push(make_error_at(
                     source_name,
                     Span::new(err.start, err.end),
@@ -2134,27 +2155,67 @@ fn advance_line_col(
     }
 }
 
-fn offset_line_col(
-    input: &str,
+struct TokenErrCursor<'a> {
+    input: &'a str,
     tok_start: usize,
     tok_line: usize,
-    tok_col: u32,
-    offset: usize,
-) -> (usize, usize) {
-    let target = offset.clamp(tok_start, input.len());
-    let mut line = tok_line;
-    let mut col = usize::try_from(tok_col)
-        .unwrap_or(usize::MAX)
-        .saturating_add(1);
-    for ch in input[tok_start..target].chars() {
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
+    tok_col_1based: usize,
+    last_off: usize,
+    line: usize,
+    col: usize,
+}
+
+impl<'a> TokenErrCursor<'a> {
+    fn new(input: &'a str, tok_start: usize, tok_line: usize, tok_col: u32) -> Self {
+        let col = usize::try_from(tok_col)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        Self {
+            input,
+            tok_start,
+            tok_line,
+            tok_col_1based: col,
+            last_off: tok_start,
+            line: tok_line,
+            col,
         }
     }
-    (line, col)
+
+    fn line_col(&mut self, offset: usize) -> (usize, usize) {
+        let mut target = offset.clamp(self.tok_start, self.input.len());
+        while target > self.tok_start && !self.input.is_char_boundary(target) {
+            target -= 1;
+        }
+        if target < self.last_off {
+            self.last_off = self.tok_start;
+            self.line = self.tok_line;
+            self.col = self.tok_col_1based;
+        }
+        if target > self.last_off {
+            let slice = &self.input[self.last_off..target];
+            if slice.is_ascii() {
+                for &b in slice.as_bytes() {
+                    if b == b'\n' {
+                        self.line += 1;
+                        self.col = 1;
+                    } else {
+                        self.col += 1;
+                    }
+                }
+            } else {
+                for ch in slice.chars() {
+                    if ch == '\n' {
+                        self.line += 1;
+                        self.col = 1;
+                    } else {
+                        self.col += 1;
+                    }
+                }
+            }
+            self.last_off = target;
+        }
+        (self.line, self.col)
+    }
 }
 
 fn make_error_at(

@@ -1513,3 +1513,151 @@ fn value_spanned_accessors_display_hash_and_iterative_drop() {
     drop(deep_sp);
     drop(deep_doc);
 }
+
+#[test]
+fn formatter_inline_block_comments_preserve_offside_and_idempotency() {
+    let cases = [
+        // Leading / middle inline block comments in records that break across lines.
+        r#"{ /* note */ first_field = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; second_field = 2 }"#,
+        r#"{ first_field = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; /* note */ second_field = 2 }"#,
+        "{\n  // heading\n  /* note */ first = 1; second = 2\n}",
+        // Top-level inline block comments before multi-line containers & constructors.
+        r#"/* header */ ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]"#,
+        r#"/* header */ ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")"#,
+        r#"/* header */ App.Config "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#,
+        // Parenthesized outer inline comments.
+        r#"((/* a */ ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] /* b */))"#,
+        // Comment before/after `=` with multi-line RHS constructor.
+        "{\n  a = // c\n    /* d */ Bar \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n  b = 2\n}",
+        "{\n  a\n    // c\n    = Bar \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n  b = 2\n}",
+        "{\n  a\n    // c\n    /* d */ = Bar \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n  b = 2\n}",
+        // Root trailing multi-line block comment idempotency.
+        "App.Con \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" {\n  a = 1\n} /* a\n  b */",
+    ];
+
+    let widths = [
+        LayoutOptions::default(),
+        LayoutOptions {
+            page_width: PageWidth::AvailablePerLine {
+                line_width: 32,
+                ribbon_fraction: 1.0,
+            },
+        },
+        LayoutOptions {
+            page_width: PageWidth::Unbounded,
+        },
+    ];
+
+    for src in cases {
+        let orig = parse_text("orig", src)
+            .unwrap_or_else(|e| panic!("test input failed to parse:\n{src}\nerr: {e}"));
+        for opts in widths {
+            let formatted = format_text_with_options("fmt", src, opts)
+                .unwrap_or_else(|e| panic!("format failed:\n{src}\nerr: {e}"));
+            let reparsed = parse_text("reparse", &formatted).unwrap_or_else(|e| {
+                panic!("formatted output is invalid FLN:\n{formatted}\nerr: {e}")
+            });
+            assert_eq!(reparsed, orig, "AST changed:\n{formatted}");
+            let second = format_text_with_options("fmt2", &formatted, opts)
+                .unwrap_or_else(|e| panic!("second format failed:\n{formatted}\nerr: {e}"));
+            assert_eq!(
+                second, formatted,
+                "format not idempotent:\nfirst:\n{formatted}\nsecond:\n{second}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ast_recovery_linear_escapes_iterative_convert_into_bigint_field_order_and_empty_depth() {
+    // Thousands of invalid string escapes recover and render cleanly with shared LineIndex.
+    let mut bad_str = String::with_capacity(4_002);
+    bad_str.push('"');
+    for _ in 0..2_000 {
+        bad_str.push_str("\\q");
+    }
+    bad_str.push('"');
+    let recovered = parse_spanned_recover("esc.fln", &bad_str);
+    assert_eq!(recovered.errors.len(), 2_000);
+    assert_eq!(recovered.errors[0].column(), 2);
+    assert_eq!(recovered.errors[1_999].column(), 4_000);
+    let idx = LineIndex::new(&bad_str);
+    let first_rendered = recovered.errors[0].render_with_index(&bad_str, &idx);
+    assert!(first_rendered.contains("esc.fln:1:2"), "{first_rendered}");
+
+    // Deep SpannedValue::to_value and into_value are iterative (no stack overflow).
+    let mut deep = SpannedValue::new(SpannedValueKind::Unit, Span::new(0, 2));
+    for _ in 0..15_000 {
+        deep = SpannedValue::new(SpannedValueKind::List(vec![deep]), Span::new(0, 2));
+    }
+    let cloned = deep.to_value();
+    let owned = deep.into_value();
+    let count_depth = |val: &Value| -> usize {
+        use fln::functor::{ValueF, cata};
+        cata(val, &mut |layer| match layer {
+            ValueF::Unit => 1,
+            ValueF::List(xs) => 1 + xs.into_iter().sum::<usize>(),
+            _ => 0,
+        })
+    };
+    assert_eq!(count_depth(&cloned), 15_001);
+    assert_eq!(count_depth(&owned), 15_001);
+
+    // `Value::into_bigint` consumes Value::BigInt.
+    let big = BigInt::parse("987654321098765432109876543210n").expect("big");
+    assert_eq!(Value::BigInt(big.clone()).into_bigint(), Some(big));
+    assert_eq!(Value::Int(1).into_bigint(), None);
+
+    // `SpannedValue::field` matches `to_value()`/`into_value()` last-wins on duplicate manual fields.
+    let dup = SpannedValue::new(
+        SpannedValueKind::Record(vec![
+            SpannedField {
+                name: Spanned::new("x".to_owned(), Span::new(0, 1)),
+                value: SpannedValue::new(
+                    SpannedValueKind::Int {
+                        value: 1,
+                        suffix: None,
+                        raw: None,
+                    },
+                    Span::new(4, 5),
+                ),
+                span: Span::new(0, 5),
+            },
+            SpannedField {
+                name: Spanned::new("x".to_owned(), Span::new(7, 8)),
+                value: SpannedValue::new(
+                    SpannedValueKind::Int {
+                        value: 2,
+                        suffix: None,
+                        raw: None,
+                    },
+                    Span::new(11, 12),
+                ),
+                span: Span::new(7, 12),
+            },
+        ]),
+        Span::new(0, 12),
+    );
+    assert_eq!(dup.field("x").and_then(|f| f.value.as_int()), Some(2));
+    assert_eq!(dup.get("x").and_then(SpannedValue::as_int), Some(2));
+    assert_eq!(dup.to_value().get("x").and_then(Value::as_int), Some(2));
+
+    // `max_depth: 0` treats empty `[]` consistently with `()` and `{}`.
+    let zero_depth = ParseLimits {
+        max_depth: 0,
+        ..ParseLimits::default()
+    };
+    assert_eq!(
+        parse_text_with_limits("u", "()", zero_depth),
+        Ok(Value::Unit)
+    );
+    assert_eq!(
+        parse_text_with_limits("l", "[]", zero_depth),
+        Ok(Value::List(Vec::new()))
+    );
+    assert_eq!(
+        parse_text_with_limits("r", "{}", zero_depth),
+        Ok(Value::Record(BTreeMap::new()))
+    );
+    assert!(parse_text_with_limits("l1", "[1]", zero_depth).is_err());
+}

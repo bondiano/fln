@@ -52,15 +52,22 @@ impl LineIndex {
 
     /// Resolves a UTF-8 byte `offset` into a 1-based [`LineCol`] in $O(\log L)$ time.
     ///
-    /// Offsets past the end of `source` are clamped to `source.len()`, and
-    /// mid-character offsets are snapped backward to the nearest UTF-8 boundary.
+    /// Offsets past the end of `source` are clamped to `source.len()`, mid-character
+    /// offsets are snapped backward to the nearest UTF-8 boundary, and an offset
+    /// pointing at `\n` in a `\r\n` terminator is aligned to the end of the visible
+    /// line (before `\r`).
     pub fn line_col(&self, source: &str, offset: usize) -> LineCol {
-        let clamped = clamp_char_boundary(source, offset);
+        let mut clamped = clamp_char_boundary(source, offset);
         let line_idx = match self.line_starts.binary_search(&clamped) {
             Ok(idx) => idx,
             Err(next) => next.saturating_sub(1),
         };
-        let line_start = self.line_starts[line_idx];
+        let line_start = clamp_char_boundary(source, self.line_starts[line_idx]).min(clamped);
+        let bytes = source.as_bytes();
+        if clamped > line_start && bytes.get(clamped) == Some(&b'\n') && bytes[clamped - 1] == b'\r'
+        {
+            clamped -= 1;
+        }
         let prefix = &source[line_start..clamped];
         let col = if prefix.is_ascii() {
             prefix.len() + 1
@@ -74,6 +81,9 @@ impl LineIndex {
     }
 
     /// Returns the byte range of 1-based `line` excluding any trailing `\r\n` or `\n`.
+    ///
+    /// Returns `None` if `line` is out of bounds or does not correspond to a valid
+    /// UTF-8 slice of `source`.
     pub fn line_range(&self, source: &str, line: usize) -> Option<Range<usize>> {
         if line == 0 || line > self.line_starts.len() {
             return None;
@@ -84,6 +94,14 @@ impl LineIndex {
         } else {
             source.len()
         };
+        if start > source.len()
+            || raw_end > source.len()
+            || start > raw_end
+            || !source.is_char_boundary(start)
+            || !source.is_char_boundary(raw_end)
+        {
+            return None;
+        }
         let mut end = raw_end;
         let bytes = source.as_bytes();
         if end > start && bytes[end - 1] == b'\n' {
@@ -147,8 +165,8 @@ impl Span {
 
     /// Returns `true` if `self` and `other` overlap by at least one byte (or share an empty point).
     pub const fn intersects(self, other: Self) -> bool {
-        if self.is_empty() && other.is_empty() {
-            self.start == other.start
+        if self.is_empty() || other.is_empty() {
+            self.start == self.end && other.start == other.end && self.start == other.start
         } else {
             self.start < other.end && other.start < self.end
         }
@@ -296,5 +314,24 @@ mod tests {
             sp.to_string(),
             format!("{four_offset}..{}", four_offset + 2)
         );
+
+        // CRLF `\n` byte aligns to end of line content (same column as `\r`).
+        let cr_off = src.find('\r').expect("cr");
+        assert_eq!(index.line_col(src, cr_off), LineCol::new(1, 6));
+        assert_eq!(index.line_col(src, cr_off + 1), LineCol::new(1, 6));
+
+        // Mismatched multibyte source never panics in `line_col`, `line_range`, or `line_text`.
+        let mismatched = "абв";
+        let _ = index.line_col(mismatched, 1);
+        let _ = index.line_col(mismatched, 100);
+        assert!(index.line_range(mismatched, 2).is_none());
+        assert!(index.line_text(mismatched, 2).is_none());
+
+        // `Span::intersects` handles empty and inverted spans cleanly.
+        assert!(Span::new(5, 5).intersects(Span::new(5, 5)));
+        assert!(!Span::new(5, 5).intersects(Span::new(0, 10)));
+        assert!(!Span::new(0, 10).intersects(Span::new(5, 5)));
+        assert!(!Span::new(10, 5).intersects(Span::new(10, 5)));
+        assert!(!Span::new(10, 5).intersects(Span::new(6, 8)));
     }
 }

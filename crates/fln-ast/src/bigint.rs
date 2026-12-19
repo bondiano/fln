@@ -216,16 +216,16 @@ fn clean_bigint_body(body: &str) -> Option<String> {
     if body.is_empty() {
         return None;
     }
-    let (prefix, digits) = if let Some((base, rest)) = radix(body) {
+    let (base, prefix, digits) = if let Some((base, rest)) = radix(body) {
         let p = match base {
             2 => "0b",
             8 => "0o",
             16 => "0x",
             _ => "",
         };
-        (p, rest)
+        (base, p, rest)
     } else {
-        ("", body)
+        (10, "", body)
     };
     let bytes = digits.as_bytes();
     if bytes.is_empty() || bytes[0] == b'_' || bytes[bytes.len() - 1] == b'_' {
@@ -241,6 +241,16 @@ fn clean_bigint_body(body: &str) -> Option<String> {
             }
             prev_underscore = true;
         } else {
+            let valid = match base {
+                2 => matches!(b, b'0' | b'1'),
+                8 => matches!(b, b'0'..=b'7'),
+                10 => b.is_ascii_digit(),
+                16 => b.is_ascii_hexdigit(),
+                _ => false,
+            };
+            if !valid {
+                return None;
+            }
             prev_underscore = false;
             out.push(char::from(b));
         }
@@ -286,5 +296,12 @@ mod tests {
         assert!(a < b);
         assert!(b < c);
         assert!(c < d);
+
+        // Underscores inside radix prefixes or non-radix digits are rejected.
+        assert!(BigInt::parse("0_x_FFn").is_err());
+        assert!(BigInt::parse("-0_b_101").is_err());
+        assert!(BigInt::parse("0_o_77").is_err());
+        assert!(BigInt::parse("0b102n").is_err());
+        assert!(BigInt::parse("0o78n").is_err());
     }
 }

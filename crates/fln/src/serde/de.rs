@@ -1,11 +1,13 @@
 //! `serde::Deserializer` implementation over unspanned FLN [`Value`]s.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Iter as BTreeMapIter;
 use std::slice::Iter as SliceIter;
 use std::str::FromStr;
 
-use fln_ast::{BigInt, Constructor, SPANNED_NAME, Value};
+use fln_ast::{BIGINT_NEWTYPE, BigInt, Constructor, SPANNED_NAME, Value};
+use fln_literals::{is_valid_con, is_valid_module_name, is_valid_record_field};
 use serde::de::value::BorrowedStrDeserializer;
 use serde::de::{
     self, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer, MapAccess, SeqAccess,
@@ -63,7 +65,15 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
             Value::Bool(b) => visitor.visit_bool(*b),
             Value::Int(n) => visit_i128(*n, visitor),
             Value::BigInt(big) => visit_bigint(big, visitor),
-            Value::Float(f) => visitor.visit_f64(f.into_inner()),
+            Value::Float(f) => {
+                let raw = f.into_inner();
+                if !raw.is_finite() {
+                    return Err(SerdeError::new(format!(
+                        "non-finite float `{raw}` is not allowed in FLN"
+                    )));
+                }
+                visitor.visit_f64(raw)
+            }
             Value::Char(c) => visitor.visit_char(*c),
             Value::String(s) => visitor.visit_borrowed_str(s),
             Value::Tuple(items) | Value::List(items) => {
@@ -143,7 +153,15 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self.value {
-            Value::Float(f) => visitor.visit_f64(f.into_inner()),
+            Value::Float(f) => {
+                let raw = f.into_inner();
+                if !raw.is_finite() {
+                    return Err(SerdeError::new(format!(
+                        "non-finite float `{raw}` is not allowed in FLN"
+                    )));
+                }
+                visitor.visit_f64(raw)
+            }
             _ => Err(self.unexpected("f64")),
         }
     }
@@ -234,9 +252,14 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
+        if name == BIGINT_NEWTYPE
+            && let Value::BigInt(big) = self.value
+        {
+            return visitor.visit_newtype_struct(BigIntPayloadDeserializer(big.as_str()));
+        }
         visitor.visit_newtype_struct(self)
     }
 
@@ -300,7 +323,7 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     fn deserialize_struct<V: Visitor<'de>>(
         self,
         name: &'static str,
-        _fields: &'static [&'static str],
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         if name == SPANNED_NAME {
@@ -310,6 +333,9 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
         }
         match self.value {
             Value::Record(fields) => visitor.visit_map(RecordMapAccess::new(fields)),
+            Value::Tuple(items) if name == "Span" && fields == ["start", "end"] => {
+                visitor.visit_seq(ValueSeqAccess::new(items))
+            }
             Value::Constructor(con) => {
                 if let Some(pairs) = extract_map_pairs(con) {
                     visitor.visit_map(PairListMapAccess::new(pairs))
@@ -329,16 +355,16 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     ) -> Result<V::Value, Self::Error> {
         match self.value {
             Value::Constructor(con) => {
-                if !variants.contains(&"Map")
-                    && let Some(pairs) = extract_map_pairs(con)
+                if let Some(pairs) = extract_map_pairs(con)
                     && let [Value::Tuple(pair)] = pairs
                     && let [Value::String(key), val] = pair.as_slice()
+                    && should_unwrap_map_enum(key, variants)
                 {
                     return visitor.visit_enum(RecordEnumAccess { key, value: val });
                 }
                 visitor.visit_enum(ConEnumAccess { con })
             }
-            Value::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
+            Value::String(s) => visitor.visit_enum(BorrowedStrDeserializer::new(s.as_str())),
             Value::Record(fields) if fields.len() == 1 => {
                 let (key, val) = fields.iter().next().expect("single field");
                 visitor.visit_enum(RecordEnumAccess { key, value: val })
@@ -350,7 +376,13 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self.value {
             Value::String(s) => visitor.visit_borrowed_str(s),
-            Value::Constructor(con) if con.args.is_empty() => visitor.visit_str(&con.full_name()),
+            Value::Constructor(con) if con.args.is_empty() => {
+                if con.path.is_empty() {
+                    visitor.visit_borrowed_str(&con.name)
+                } else {
+                    visitor.visit_str(&con.full_name())
+                }
+            }
             _ => Err(self.unexpected("identifier")),
         }
     }
@@ -370,6 +402,17 @@ fn visit_i128<'de, V: Visitor<'de>>(n: i128, visitor: V) -> Result<V::Value, Ser
     }
 }
 
+fn should_unwrap_map_enum(key: &str, variants: &'static [&'static str]) -> bool {
+    if variants.contains(&key) {
+        return true;
+    }
+    if variants.contains(&"Map") {
+        return false;
+    }
+    let is_qualified_con = key.contains('.') && is_valid_module_name(key);
+    !is_valid_con(key) && !is_qualified_con && !is_valid_record_field(key)
+}
+
 fn visit_bigint<'de, V: Visitor<'de>>(
     big: &'de BigInt,
     visitor: V,
@@ -383,7 +426,35 @@ fn visit_bigint<'de, V: Visitor<'de>>(
     } else if let Ok(v) = big.as_str().parse::<u128>() {
         visitor.visit_u128(v)
     } else {
-        visitor.visit_borrowed_str(big.as_str())
+        visitor.visit_newtype_struct(BigIntPayloadDeserializer(big.as_str()))
+    }
+}
+
+struct BigIntPayloadDeserializer<'de>(&'de str);
+
+impl<'de> de::Deserializer<'de> for BigIntPayloadDeserializer<'de> {
+    type Error = SerdeError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_borrowed_str(self.0)
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        if name == BIGINT_NEWTYPE {
+            visitor.visit_newtype_struct(BorrowedStrDeserializer::new(self.0))
+        } else {
+            visitor.visit_borrowed_str(self.0)
+        }
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct seq tuple tuple_struct map
+        struct enum identifier ignored_any
     }
 }
 
@@ -426,15 +497,22 @@ fn deserialize_con_any<'de, V: Visitor<'de>>(
     {
         return visitor.visit_seq(ValueSeqAccess::new(items));
     }
-    let full = con.full_name();
+    let key: Cow<'de, str> = if con.path.is_empty() {
+        Cow::Borrowed(con.name.as_str())
+    } else {
+        Cow::Owned(con.full_name())
+    };
     match con.args.as_slice() {
-        [] => visitor.visit_str(&full),
+        [] => match key {
+            Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+            Cow::Owned(s) => visitor.visit_str(&s),
+        },
         [only] => visitor.visit_map(SingleEntryMapAccess {
-            key: Some(full),
+            key: Some(key),
             value: SingleEntryValue::One(only),
         }),
         many => visitor.visit_map(SingleEntryMapAccess {
-            key: Some(full),
+            key: Some(key),
             value: SingleEntryValue::Tuple(many),
         }),
     }
@@ -628,7 +706,7 @@ enum SingleEntryValue<'de> {
 }
 
 struct SingleEntryMapAccess<'de> {
-    key: Option<String>,
+    key: Option<Cow<'de, str>>,
     value: SingleEntryValue<'de>,
 }
 
@@ -642,7 +720,10 @@ impl<'de> MapAccess<'de> for SingleEntryMapAccess<'de> {
         let Some(key) = self.key.take() else {
             return Ok(None);
         };
-        seed.deserialize(key.into_deserializer()).map(Some)
+        match key {
+            Cow::Borrowed(s) => seed.deserialize(BorrowedStrDeserializer::new(s)).map(Some),
+            Cow::Owned(s) => seed.deserialize(s.into_deserializer()).map(Some),
+        }
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(
@@ -685,7 +766,11 @@ impl<'de> EnumAccess<'de> for ConEnumAccess<'de> {
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Self::Error> {
         let full = self.con.full_name();
-        let val = seed.deserialize(full.clone().into_deserializer())?;
+        let val = if self.con.path.is_empty() {
+            seed.deserialize(BorrowedStrDeserializer::new(self.con.name.as_str()))?
+        } else {
+            seed.deserialize(full.clone().into_deserializer())?
+        };
         Ok((
             val,
             ConVariantAccess {

@@ -502,3 +502,186 @@ fn serde_tuple_length_span_f32_char_set_map_variant_hashmap_and_zero_copy() {
     assert!(rendered.contains("cfg.fln:1:10"), "got:\n{rendered}");
     assert!(rendered.contains("^^^^^"), "got:\n{rendered}");
 }
+
+#[test]
+fn serde_enum_map_collision_and_skipped_tuple_variants() {
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    enum Cmd {
+        #[serde(rename = "run-now")]
+        RunNow(i32),
+        Map(BTreeMap<String, i32>),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum TupSkip {
+        Pair(i32, #[serde(skip)] i32),
+        AllSkipped(#[serde(skip)] i32),
+    }
+
+    let run = Cmd::RunNow(7);
+    let run_s = to_string(&run).expect("ser RunNow");
+    assert_eq!(run_s, r#"Map [("run-now", 7)]"#);
+    assert_eq!(from_str::<Cmd>("cmd", &run_s), Ok(run.clone()));
+    assert_eq!(from_spanned_str::<Cmd>("cmd", &run_s), Ok(run));
+
+    let map_v = Cmd::Map(BTreeMap::from([("a".to_owned(), 1)]));
+    let map_s = to_string(&map_v).expect("ser Map");
+    assert_eq!(from_str::<Cmd>("cmd_m", &map_s), Ok(map_v.clone()));
+    assert_eq!(from_spanned_str::<Cmd>("cmd_m", &map_s), Ok(map_v));
+
+    let pair = TupSkip::Pair(42, 0);
+    let pair_s = to_string(&pair).expect("ser Pair");
+    assert_eq!(pair_s, "{ pair = (42,) }");
+    assert_eq!(from_str::<TupSkip>("ts", &pair_s), Ok(pair.clone()));
+    assert_eq!(from_spanned_str::<TupSkip>("ts", &pair_s), Ok(pair));
+
+    let all_skip = TupSkip::AllSkipped(0);
+    let all_skip_s = to_string(&all_skip).expect("ser AllSkipped");
+    assert_eq!(all_skip_s, "\"all_skipped\"");
+    assert_eq!(
+        from_str::<TupSkip>("ts2", &all_skip_s),
+        Ok(all_skip.clone())
+    );
+    assert_eq!(
+        from_spanned_str::<TupSkip>("ts2", &all_skip_s),
+        Ok(all_skip)
+    );
+}
+
+#[test]
+fn serde_bigint_u128_set_span_and_non_finite_floats() {
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(untagged)]
+    enum TextOrBig {
+        Text(String),
+        Num(BigInt),
+    }
+
+    let mid_u128 = u128::from(u64::MAX) + 1;
+    let strict_u128 = to_string_strict(&mid_u128, LayoutOptions::flick()).expect("strict u128");
+    assert_eq!(strict_u128, format!("{mid_u128}n"));
+    assert_eq!(from_str::<u128>("u128", &strict_u128), Ok(mid_u128));
+    assert_eq!(from_spanned_str::<u128>("u128", &strict_u128), Ok(mid_u128));
+
+    let big40_src = "1234567890123456789012345678901234567890n";
+    let big40 = BigInt::parse(big40_src).expect("big40");
+    assert_eq!(
+        from_str::<Value>("b", big40_src),
+        Ok(Value::BigInt(big40.clone()))
+    );
+    assert_eq!(
+        from_spanned_str::<Value>("b", big40_src),
+        Ok(Value::BigInt(big40.clone()))
+    );
+    assert_eq!(
+        from_str::<TextOrBig>("u", big40_src),
+        Ok(TextOrBig::Num(big40.clone()))
+    );
+    assert_eq!(
+        from_spanned_str::<TextOrBig>("u", big40_src),
+        Ok(TextOrBig::Num(big40))
+    );
+    assert_eq!(
+        from_str::<TextOrBig>("u_s", r#""12345""#),
+        Ok(TextOrBig::Text("12345".to_owned()))
+    );
+    assert!(from_str::<String>("j", big40_src).is_err());
+
+    let set_val = Value::constructor("Set", [Value::List(vec![Value::Int(1), Value::Int(2)])]);
+    assert_eq!(
+        to_value(&set_val),
+        Ok(Value::List(vec![Value::Int(1), Value::Int(2)]))
+    );
+
+    assert_eq!(from_str::<Span>("sp", "(3, 9)"), Ok(Span::new(3, 9)));
+    assert_eq!(
+        from_spanned_str::<Span>("sp", "(3, 9)"),
+        Ok(Span::new(3, 9))
+    );
+
+    let nan_val = Value::Float(fln::Float::new(f64::NAN));
+    assert!(from_value::<f64>(&nan_val).is_err());
+    let nan_sp = fln::SpannedValue::new(
+        fln::SpannedValueKind::Float {
+            value: fln::Float::new(f64::NAN),
+            suffix: None,
+            raw: None,
+        },
+        Span::new(0, 3),
+    );
+    assert!(from_spanned_value::<f64>(&nan_sp).is_err());
+}
+
+#[test]
+fn serde_nested_spanned_keys_zero_copy_identifiers_and_error_spans() {
+    use std::fmt;
+
+    use serde::Deserializer;
+    use serde::de::{Error as DeError, Visitor};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct BorrowedId<'a>(&'a str);
+    impl<'de> Deserialize<'de> for BorrowedId<'de> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = BorrowedId<'de>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("borrowed str")
+                }
+                fn visit_borrowed_str<E: DeError>(self, v: &'de str) -> Result<Self::Value, E> {
+                    Ok(BorrowedId(v))
+                }
+            }
+            deserializer.deserialize_identifier(V)
+        }
+    }
+
+    #[derive(Debug, Deserialize)]
+    enum SimpleEnum {
+        #[allow(dead_code)]
+        Known(i32),
+    }
+
+    #[derive(Serialize)]
+    enum BadNewtype {
+        Wrap(f64),
+    }
+
+    let nested_src = "{ alpha = 1 }";
+    let nested: BTreeMap<Spanned<Spanned<String>>, i32> =
+        from_spanned_str("nest", nested_src).expect("nested spanned keys");
+    let (k, v) = nested.into_iter().next().expect("entry");
+    assert_eq!(v, 1);
+    assert_eq!(k.get_ref().get_ref(), "alpha");
+    assert_eq!(k.span(), k.get_ref().span());
+    assert_eq!(k.span().slice(nested_src), Some("alpha"));
+
+    let con_ast = parse_text("id", "Alpha").expect("con");
+    assert_eq!(
+        from_value::<BorrowedId<'_>>(&con_ast),
+        Ok(BorrowedId("Alpha"))
+    );
+    let sp_con_ast = parse_spanned("id", "Alpha").expect("sp_con");
+    assert_eq!(
+        from_spanned_value::<BorrowedId<'_>>(&sp_con_ast),
+        Ok(BorrowedId("Alpha"))
+    );
+
+    let bad_con_src = "App.Unknown 1";
+    let bad_con_err = from_spanned_str::<SimpleEnum>("e", bad_con_src).expect_err("unknown");
+    let Error::Decode(dec) = bad_con_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(
+        dec.span().and_then(|s| s.slice(bad_con_src)),
+        Some("App.Unknown")
+    );
+
+    let ser_err = to_value(&BadNewtype::Wrap(f64::NAN)).expect_err("NaN rejected");
+    assert_eq!(
+        ser_err.path(),
+        &[PathSegment::Constructor("Wrap".to_owned())]
+    );
+}

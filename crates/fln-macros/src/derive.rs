@@ -3,9 +3,10 @@
 use std::collections::HashSet;
 
 use fln_literals::{is_valid_con, is_valid_module_name, is_valid_record_field};
-use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
+use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::{ToTokens as _, format_ident, quote, quote_spanned};
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned as _;
 use syn::{
     Attribute, Data, DeriveInput, ExprPath, Fields, FieldsNamed, FieldsUnnamed, GenericArgument,
     Generics, Ident, Index, LitStr, Path, PathArguments, Token, Type, Variant, WherePredicate,
@@ -14,10 +15,12 @@ use syn::{
 #[derive(Default)]
 struct ContainerAttrs {
     deny_unknown_fields: bool,
+    deny_unknown_fields_span: Option<Span>,
     constructor: Option<String>,
     module: Vec<String>,
     module_span: Option<Span>,
     rename_all: Option<RenameRule>,
+    rename_all_span: Option<Span>,
     transparent: bool,
     transparent_span: Option<Span>,
     crate_path: Option<Path>,
@@ -292,13 +295,13 @@ pub(crate) fn expand_from_fln(input: &mut DeriveInput, spanned: bool) -> syn::Re
             #[automatically_derived]
             impl #impl_generics #krate::FromSpannedFln for #name #ty_generics #where_clause {
                 #[allow(unused_mut, unused_variables)]
-                fn parse_spanned_fln(value: &#krate::SpannedValue) -> #krate::DecodeResult<Self> {
+                fn parse_spanned_fln(__value: &#krate::SpannedValue) -> #krate::DecodeResult<Self> {
                     #body
                 }
 
                 #[allow(unused_mut, unused_variables)]
                 fn parse_spanned_fln_all(
-                    value: &#krate::SpannedValue,
+                    __value: &#krate::SpannedValue,
                 ) -> ::core::result::Result<Self, #krate::DecodeErrors> {
                     #body_all
                 }
@@ -310,13 +313,13 @@ pub(crate) fn expand_from_fln(input: &mut DeriveInput, spanned: bool) -> syn::Re
             #[automatically_derived]
             impl #impl_generics #krate::FromFln for #name #ty_generics #where_clause {
                 #[allow(unused_mut, unused_variables)]
-                fn parse_fln(value: &#krate::Value) -> #krate::DecodeResult<Self> {
+                fn parse_fln(__value: &#krate::Value) -> #krate::DecodeResult<Self> {
                     #body
                 }
 
                 #[allow(unused_mut, unused_variables)]
                 fn parse_fln_all(
-                    value: &#krate::Value,
+                    __value: &#krate::Value,
                 ) -> ::core::result::Result<Self, #krate::DecodeErrors> {
                     #body_all
                 }
@@ -326,6 +329,74 @@ pub(crate) fn expand_from_fln(input: &mut DeriveInput, spanned: bool) -> syn::Re
     }
 }
 
+struct GenericParamSet {
+    types: HashSet<String>,
+    consts: HashSet<String>,
+    maybe_unsized: HashSet<String>,
+}
+
+impl GenericParamSet {
+    fn from_generics(generics: &Generics) -> Self {
+        let types: HashSet<String> = generics
+            .type_params()
+            .map(|tp| strip_raw_ident(&tp.ident))
+            .collect();
+        let consts: HashSet<String> = generics
+            .const_params()
+            .map(|cp| strip_raw_ident(&cp.ident))
+            .collect();
+        let mut maybe_unsized = HashSet::new();
+        for tp in generics.type_params() {
+            if bounds_contain_maybe_sized(&tp.bounds) {
+                maybe_unsized.insert(strip_raw_ident(&tp.ident));
+            }
+        }
+        if let Some(wc) = &generics.where_clause {
+            for pred in &wc.predicates {
+                if let WherePredicate::Type(pt) = pred
+                    && bounds_contain_maybe_sized(&pt.bounds)
+                    && let Type::Path(tp) = &pt.bounded_ty
+                    && tp.qself.is_none()
+                    && tp.path.leading_colon.is_none()
+                    && tp.path.segments.len() == 1
+                {
+                    let name = strip_raw_ident(&tp.path.segments[0].ident);
+                    if types.contains(&name) {
+                        maybe_unsized.insert(name);
+                    }
+                }
+            }
+        }
+        Self {
+            types,
+            consts,
+            maybe_unsized,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.types.is_empty() && self.consts.is_empty()
+    }
+}
+
+fn bounds_contain_maybe_sized(bounds: &Punctuated<syn::TypeParamBound, Token![+]>) -> bool {
+    bounds.iter().any(|b| {
+        matches!(
+            b,
+            syn::TypeParamBound::Trait(tb)
+                if matches!(tb.modifier, syn::TraitBoundModifier::Maybe(_))
+                    && tb.path.segments.last().is_some_and(|s| s.ident == "Sized")
+        )
+    })
+}
+
+struct CollectedBounds<'a> {
+    used_params: HashSet<String>,
+    bound_tys: Vec<&'a Type>,
+    flatten_tys: Vec<&'a Type>,
+    default_tys: Vec<&'a Type>,
+}
+
 fn add_trait_bounds(
     generics: &mut Generics,
     data: &Data,
@@ -333,60 +404,55 @@ fn add_trait_bounds(
     flatten_trait_path: &TokenStream,
     include_defaults: bool,
 ) -> syn::Result<()> {
-    let param_names: HashSet<String> = generics
-        .type_params()
-        .map(|tp| tp.ident.to_string())
-        .collect();
-    if param_names.is_empty() {
+    let params = GenericParamSet::from_generics(generics);
+    if params.is_empty() {
         return Ok(());
     }
 
-    let mut used = HashSet::new();
-    let mut flatten_tys: Vec<&Type> = Vec::new();
-    let mut default_tys: Vec<&Type> = Vec::new();
+    let mut collected = CollectedBounds {
+        used_params: HashSet::new(),
+        bound_tys: Vec::new(),
+        flatten_tys: Vec::new(),
+        default_tys: Vec::new(),
+    };
     match data {
-        Data::Struct(s) => collect_fields_bounds(
-            &s.fields,
-            &param_names,
-            &mut used,
-            &mut flatten_tys,
-            &mut default_tys,
-            include_defaults,
-        )?,
+        Data::Struct(s) => {
+            collect_fields_bounds(&s.fields, &params, &mut collected, include_defaults)?;
+        }
         Data::Enum(e) => {
             for variant in &e.variants {
-                collect_fields_bounds(
-                    &variant.fields,
-                    &param_names,
-                    &mut used,
-                    &mut flatten_tys,
-                    &mut default_tys,
-                    include_defaults,
-                )?;
+                collect_fields_bounds(&variant.fields, &params, &mut collected, include_defaults)?;
             }
         }
         Data::Union(_) => {}
     }
 
-    if used.is_empty() && flatten_tys.is_empty() && default_tys.is_empty() {
+    if collected.used_params.is_empty()
+        && collected.bound_tys.is_empty()
+        && collected.flatten_tys.is_empty()
+        && collected.default_tys.is_empty()
+    {
         return Ok(());
     }
 
     let mut predicates: Vec<WherePredicate> = generics
         .type_params()
-        .filter(|tp| used.contains(&tp.ident.to_string()))
+        .filter(|tp| collected.used_params.contains(&strip_raw_ident(&tp.ident)))
         .map(|tp| {
             let ident = &tp.ident;
             syn::parse2::<WherePredicate>(quote! { #ident: #trait_path })
         })
         .collect::<syn::Result<_>>()?;
 
-    for ty in flatten_tys {
+    for ty in collected.bound_tys {
+        predicates.push(syn::parse2::<WherePredicate>(quote! { #ty: #trait_path })?);
+    }
+    for ty in collected.flatten_tys {
         predicates.push(syn::parse2::<WherePredicate>(
             quote! { #ty: #flatten_trait_path },
         )?);
     }
-    for ty in default_tys {
+    for ty in collected.default_tys {
         predicates.push(syn::parse2::<WherePredicate>(
             quote! { #ty: ::core::default::Default },
         )?);
@@ -401,10 +467,8 @@ fn add_trait_bounds(
 
 fn collect_fields_bounds<'a>(
     fields: &'a Fields,
-    param_names: &HashSet<String>,
-    used: &mut HashSet<String>,
-    flatten_tys: &mut Vec<&'a Type>,
-    default_tys: &mut Vec<&'a Type>,
+    params: &GenericParamSet,
+    out: &mut CollectedBounds<'a>,
     include_defaults: bool,
 ) -> syn::Result<()> {
     let is_named = matches!(fields, Fields::Named(_));
@@ -414,41 +478,207 @@ fn collect_fields_bounds<'a>(
             .as_ref()
             .map_or_else(Span::call_site, Ident::span);
         let attrs = parse_field_attrs(&field.attrs, span, is_named)?;
-        let mut field_params = HashSet::new();
-        collect_type_params(&field.ty, param_names, &mut field_params);
+        let mut refs_any = false;
+        let mut refs_unsized = false;
+        scan_type_refs(&field.ty, params, &mut refs_any, &mut refs_unsized);
+
         if include_defaults
-            && !field_params.is_empty()
+            && refs_any
+            && !is_phantom_data_type(&field.ty)
             && (matches!(attrs.default, FieldDefault::Trait)
                 || (attrs.skip && matches!(attrs.default, FieldDefault::None)))
         {
-            default_tys.push(&field.ty);
+            out.default_tys.push(&field.ty);
         }
         if attrs.skip || attrs.with.is_some() {
             continue;
         }
         if attrs.flatten {
-            if !field_params.is_empty() {
-                flatten_tys.push(&field.ty);
+            if refs_any {
+                out.flatten_tys.push(&field.ty);
             }
             continue;
         }
-        used.extend(field_params);
+        if refs_unsized {
+            if !is_phantom_data_type(&field.ty) {
+                out.bound_tys.push(&field.ty);
+            }
+            continue;
+        }
+        collect_codec_bounds(&field.ty, params, &mut out.used_params, &mut out.bound_tys);
     }
     Ok(())
 }
 
-fn collect_type_params(ty: &Type, param_names: &HashSet<String>, used: &mut HashSet<String>) {
+fn is_phantom_data_type(ty: &Type) -> bool {
+    let Type::Path(tp) = ty else {
+        return false;
+    };
+    tp.qself.is_none()
+        && tp
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "PhantomData")
+}
+
+fn expr_references_const(expr: &syn::Expr, const_params: &HashSet<String>) -> bool {
+    if const_params.is_empty() {
+        return false;
+    }
+    tokens_reference_const(expr.to_token_stream(), const_params)
+}
+
+fn tokens_reference_const(stream: TokenStream, const_params: &HashSet<String>) -> bool {
+    for tt in stream {
+        match tt {
+            TokenTree::Ident(ident) => {
+                if const_params.contains(&strip_raw_ident(&ident)) {
+                    return true;
+                }
+            }
+            TokenTree::Group(group) => {
+                if tokens_reference_const(group.stream(), const_params) {
+                    return true;
+                }
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    false
+}
+
+fn scan_type_refs(
+    ty: &Type,
+    params: &GenericParamSet,
+    refs_any: &mut bool,
+    refs_unsized: &mut bool,
+) {
     match ty {
         Type::Path(tp) => {
             if tp.qself.is_none()
                 && tp.path.leading_colon.is_none()
                 && let Some(first) = tp.path.segments.first()
-                && param_names.contains(&first.ident.to_string())
             {
-                used.insert(first.ident.to_string());
+                let name = strip_raw_ident(&first.ident);
+                if params.types.contains(&name) {
+                    *refs_any = true;
+                    if params.maybe_unsized.contains(&name) {
+                        *refs_unsized = true;
+                    }
+                }
             }
             if let Some(qself) = &tp.qself {
-                collect_type_params(&qself.ty, param_names, used);
+                scan_type_refs(&qself.ty, params, refs_any, refs_unsized);
+            }
+            for seg in &tp.path.segments {
+                scan_path_args_refs(&seg.arguments, params, refs_any, refs_unsized);
+            }
+        }
+        Type::Reference(r) => scan_type_refs(&r.elem, params, refs_any, refs_unsized),
+        Type::Ptr(p) => scan_type_refs(&p.elem, params, refs_any, refs_unsized),
+        Type::Slice(s) => scan_type_refs(&s.elem, params, refs_any, refs_unsized),
+        Type::Array(a) => {
+            scan_type_refs(&a.elem, params, refs_any, refs_unsized);
+            if expr_references_const(&a.len, &params.consts) {
+                *refs_any = true;
+            }
+        }
+        Type::Tuple(t) => {
+            for elem in &t.elems {
+                scan_type_refs(elem, params, refs_any, refs_unsized);
+            }
+        }
+        Type::Paren(p) => scan_type_refs(&p.elem, params, refs_any, refs_unsized),
+        Type::Group(g) => scan_type_refs(&g.elem, params, refs_any, refs_unsized),
+        Type::BareFn(bf) => {
+            for arg in &bf.inputs {
+                scan_type_refs(&arg.ty, params, refs_any, refs_unsized);
+            }
+            if let syn::ReturnType::Type(_, ret) = &bf.output {
+                scan_type_refs(ret, params, refs_any, refs_unsized);
+            }
+        }
+        Type::TraitObject(to) => {
+            for bound in &to.bounds {
+                if let syn::TypeParamBound::Trait(tb) = bound {
+                    for seg in &tb.path.segments {
+                        scan_path_args_refs(&seg.arguments, params, refs_any, refs_unsized);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_path_args_refs(
+    args: &PathArguments,
+    params: &GenericParamSet,
+    refs_any: &mut bool,
+    refs_unsized: &mut bool,
+) {
+    match args {
+        PathArguments::None => {}
+        PathArguments::AngleBracketed(ab) => {
+            for arg in &ab.args {
+                match arg {
+                    GenericArgument::Type(inner) => {
+                        scan_type_refs(inner, params, refs_any, refs_unsized);
+                    }
+                    GenericArgument::AssocType(assoc) => {
+                        scan_type_refs(&assoc.ty, params, refs_any, refs_unsized);
+                    }
+                    GenericArgument::Const(expr) if expr_references_const(expr, &params.consts) => {
+                        *refs_any = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        PathArguments::Parenthesized(par) => {
+            for input in &par.inputs {
+                scan_type_refs(input, params, refs_any, refs_unsized);
+            }
+            if let syn::ReturnType::Type(_, ret) = &par.output {
+                scan_type_refs(ret, params, refs_any, refs_unsized);
+            }
+        }
+    }
+}
+
+fn collect_codec_bounds<'a>(
+    ty: &'a Type,
+    params: &GenericParamSet,
+    used_params: &mut HashSet<String>,
+    bound_tys: &mut Vec<&'a Type>,
+) {
+    if is_phantom_data_type(ty) {
+        return;
+    }
+    match ty {
+        Type::Path(tp) => {
+            if tp.qself.is_some() {
+                let mut refs_any = false;
+                let mut refs_unsized = false;
+                scan_type_refs(ty, params, &mut refs_any, &mut refs_unsized);
+                if refs_any {
+                    bound_tys.push(ty);
+                }
+                return;
+            }
+            if tp.path.leading_colon.is_none()
+                && let Some(first) = tp.path.segments.first()
+            {
+                let name = strip_raw_ident(&first.ident);
+                if params.types.contains(&name) {
+                    if tp.path.segments.len() > 1 {
+                        bound_tys.push(ty);
+                    } else {
+                        used_params.insert(name);
+                    }
+                    return;
+                }
             }
             for seg in &tp.path.segments {
                 match &seg.arguments {
@@ -457,10 +687,10 @@ fn collect_type_params(ty: &Type, param_names: &HashSet<String>, used: &mut Hash
                         for arg in &ab.args {
                             match arg {
                                 GenericArgument::Type(inner) => {
-                                    collect_type_params(inner, param_names, used);
+                                    collect_codec_bounds(inner, params, used_params, bound_tys);
                                 }
                                 GenericArgument::AssocType(assoc) => {
-                                    collect_type_params(&assoc.ty, param_names, used);
+                                    collect_codec_bounds(&assoc.ty, params, used_params, bound_tys);
                                 }
                                 _ => {}
                             }
@@ -468,25 +698,51 @@ fn collect_type_params(ty: &Type, param_names: &HashSet<String>, used: &mut Hash
                     }
                     PathArguments::Parenthesized(par) => {
                         for input in &par.inputs {
-                            collect_type_params(input, param_names, used);
+                            collect_codec_bounds(input, params, used_params, bound_tys);
                         }
                         if let syn::ReturnType::Type(_, ret) = &par.output {
-                            collect_type_params(ret, param_names, used);
+                            collect_codec_bounds(ret, params, used_params, bound_tys);
                         }
                     }
                 }
             }
         }
-        Type::Reference(r) => collect_type_params(&r.elem, param_names, used),
-        Type::Slice(s) => collect_type_params(&s.elem, param_names, used),
-        Type::Array(a) => collect_type_params(&a.elem, param_names, used),
+        Type::Reference(r) => collect_codec_bounds(&r.elem, params, used_params, bound_tys),
+        Type::Ptr(p) => collect_codec_bounds(&p.elem, params, used_params, bound_tys),
+        Type::Slice(s) => collect_codec_bounds(&s.elem, params, used_params, bound_tys),
+        Type::Array(a) => collect_codec_bounds(&a.elem, params, used_params, bound_tys),
         Type::Tuple(t) => {
             for elem in &t.elems {
-                collect_type_params(elem, param_names, used);
+                collect_codec_bounds(elem, params, used_params, bound_tys);
             }
         }
-        Type::Paren(p) => collect_type_params(&p.elem, param_names, used),
-        Type::Group(g) => collect_type_params(&g.elem, param_names, used),
+        Type::Paren(p) => collect_codec_bounds(&p.elem, params, used_params, bound_tys),
+        Type::Group(g) => collect_codec_bounds(&g.elem, params, used_params, bound_tys),
+        Type::BareFn(bf) => {
+            for arg in &bf.inputs {
+                collect_codec_bounds(&arg.ty, params, used_params, bound_tys);
+            }
+            if let syn::ReturnType::Type(_, ret) = &bf.output {
+                collect_codec_bounds(ret, params, used_params, bound_tys);
+            }
+        }
+        Type::TraitObject(to) => {
+            for bound in &to.bounds {
+                if let syn::TypeParamBound::Trait(tb) = bound {
+                    for seg in &tb.path.segments {
+                        if let PathArguments::AngleBracketed(ab) = &seg.arguments {
+                            for arg in &ab.args {
+                                if let GenericArgument::Type(inner) = arg {
+                                    collect_codec_bounds(inner, params, used_params, bound_tys);
+                                } else if let GenericArgument::AssocType(assoc) = arg {
+                                    collect_codec_bounds(&assoc.ty, params, used_params, bound_tys);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -572,6 +828,7 @@ fn expand_to_fln_struct(
             }
         }
         Fields::Unnamed(unnamed) => {
+            validate_non_named_struct_attrs(attrs, ident)?;
             let con = attrs
                 .constructor
                 .clone()
@@ -582,6 +839,7 @@ fn expand_to_fln_struct(
             Ok(emit_to_fln_con(module, &con, &args, krate))
         }
         Fields::Unit => {
+            validate_non_named_struct_attrs(attrs, ident)?;
             let con = attrs
                 .constructor
                 .clone()
@@ -591,6 +849,24 @@ fn expand_to_fln_struct(
             Ok(emit_to_fln_con(module, &con, &args, krate))
         }
     }
+}
+
+fn validate_non_named_struct_attrs(attrs: &ContainerAttrs, ident: &Ident) -> syn::Result<()> {
+    if attrs.deny_unknown_fields {
+        return Err(syn::Error::new(
+            attrs
+                .deny_unknown_fields_span
+                .unwrap_or_else(|| ident.span()),
+            "`#[fln(deny_unknown_fields)]` applies only to named-field structs and enums",
+        ));
+    }
+    if attrs.rename_all.is_some() {
+        return Err(syn::Error::new(
+            attrs.rename_all_span.unwrap_or_else(|| ident.span()),
+            "`#[fln(rename_all = \"...\")]` applies only to named-field structs and enums",
+        ));
+    }
+    Ok(())
 }
 
 fn expand_to_fln_transparent(fields: &Fields, krate: &TokenStream) -> syn::Result<TokenStream> {
@@ -868,7 +1144,7 @@ fn expand_from_fln_struct(
                 };
                 Ok(emit_match_con(module, con, mode, collect_all, &body, krate))
             } else {
-                let target = quote! { value };
+                let target = quote! { __value };
                 expand_from_fln_named_fields(
                     &self_ctor,
                     named,
@@ -881,6 +1157,7 @@ fn expand_from_fln_struct(
             }
         }
         Fields::Unnamed(unnamed) => {
+            validate_non_named_struct_attrs(attrs, ident)?;
             let con = attrs
                 .constructor
                 .clone()
@@ -898,6 +1175,7 @@ fn expand_from_fln_struct(
             ))
         }
         Fields::Unit => {
+            validate_non_named_struct_attrs(attrs, ident)?;
             let con = attrs
                 .constructor
                 .clone()
@@ -945,7 +1223,7 @@ fn expand_from_fln_transparent(
                     assigns.push(quote! { #f_ident: #default_expr });
                 } else {
                     let decoded =
-                        emit_value_decode(&quote! { value }, &f_attrs, mode, collect_all, krate);
+                        emit_value_decode(&quote! { __value }, &f_attrs, mode, collect_all, krate);
                     assigns.push(quote! { #f_ident: #decoded? });
                 }
             }
@@ -962,7 +1240,7 @@ fn expand_from_fln_transparent(
                     elems.push(default_expr);
                 } else {
                     let decoded =
-                        emit_value_decode(&quote! { value }, &f_attrs, mode, collect_all, krate);
+                        emit_value_decode(&quote! { __value }, &f_attrs, mode, collect_all, krate);
                     elems.push(quote! { #decoded? });
                 }
             }
@@ -1102,7 +1380,7 @@ fn emit_enum_dispatch(
     let path_check = emit_module_path_check(module, mode);
     if mode.is_spanned() {
         quote! {
-            match &value.kind {
+            match &__value.kind {
                 #krate::SpannedValueKind::Constructor(__con) if #path_check => {
                     let __args = __con.args.as_slice();
                     match __con.name.get_ref().as_str() {
@@ -1116,7 +1394,7 @@ fn emit_enum_dispatch(
         }
     } else {
         quote! {
-            match value {
+            match __value {
                 #krate::Value::Constructor(__con) if #path_check => {
                     let __args = __con.args.as_slice();
                     match __con.name.as_str() {
@@ -1254,13 +1532,19 @@ fn expand_from_fln_tuple_args(
     })
 }
 
+struct FlattenFieldInfo<'a> {
+    field_ident: &'a Ident,
+    binding: Ident,
+    ty: &'a Type,
+}
+
 struct NamedRecordCodegen<'a> {
     direct_stmts: Vec<TokenStream>,
     flatten_stmts: Vec<TokenStream>,
     unwrap_stmts: Vec<TokenStream>,
     field_assigns: Vec<TokenStream>,
     all_direct_keys: Vec<String>,
-    flatten_types: Vec<&'a Type>,
+    flatten_fields: Vec<FlattenFieldInfo<'a>>,
 }
 
 fn build_named_record_codegen<'a>(
@@ -1272,16 +1556,15 @@ fn build_named_record_codegen<'a>(
 ) -> syn::Result<NamedRecordCodegen<'a>> {
     let mut seen_names = HashSet::new();
     let mut direct_stmts = Vec::new();
-    let mut flatten_stmts = Vec::new();
     let mut unwrap_stmts = Vec::new();
     let mut field_assigns = Vec::with_capacity(named.named.len());
     let mut all_direct_keys = Vec::new();
-    let mut flatten_types = Vec::new();
+    let mut flatten_fields = Vec::new();
 
     for (idx, field) in named.named.iter().enumerate() {
         let f_ident = field.ident.as_ref().expect("named field");
         let f_attrs = parse_field_attrs(&field.attrs, f_ident.span(), true)?;
-        let binding = format_ident!("__field_{idx}");
+        let binding = format_ident!("__field_{idx}", span = field.ty.span());
 
         if f_attrs.skip {
             let default_expr = f_attrs.default.expr();
@@ -1291,16 +1574,11 @@ fn build_named_record_codegen<'a>(
         }
 
         if f_attrs.flatten {
-            flatten_types.push(&field.ty);
-            push_flatten_decode_stmt(
-                &binding,
-                &field.ty,
-                mode,
-                collect_all,
-                krate,
-                &mut flatten_stmts,
-                &mut unwrap_stmts,
-            );
+            flatten_fields.push(FlattenFieldInfo {
+                field_ident: f_ident,
+                binding: binding.clone(),
+                ty: &field.ty,
+            });
             field_assigns.push(quote! { #f_ident: #binding });
             continue;
         }
@@ -1335,32 +1613,165 @@ fn build_named_record_codegen<'a>(
         field_assigns.push(quote! { #f_ident: #binding });
     }
 
+    let flatten_stmts =
+        emit_flatten_decode_stmts(&flatten_fields, mode, collect_all, krate, &mut unwrap_stmts);
+
     Ok(NamedRecordCodegen {
         direct_stmts,
         flatten_stmts,
         unwrap_stmts,
         field_assigns,
         all_direct_keys,
-        flatten_types,
+        flatten_fields,
     })
 }
 
-fn emit_deny_unknown_expr(
+fn emit_flatten_decode_stmts(
+    flatten_fields: &[FlattenFieldInfo<'_>],
+    mode: DecodeMode,
+    collect_all: bool,
+    krate: &TokenStream,
+    unwrap_stmts: &mut Vec<TokenStream>,
+) -> Vec<TokenStream> {
+    let mut stmts = Vec::new();
+    if flatten_fields.len() <= 1 {
+        for info in flatten_fields {
+            push_flatten_decode_stmt(
+                &info.binding,
+                info.ty,
+                mode,
+                collect_all,
+                krate,
+                &mut stmts,
+                unwrap_stmts,
+            );
+        }
+        return stmts;
+    }
+
+    let flatten_trait = mode.flatten_trait_path(krate);
+    for info in flatten_fields {
+        let binding = &info.binding;
+        let ty = info.ty;
+        stmts.push(quote! {
+            let mut #binding: ::core::option::Option<#ty> = ::core::option::Option::None;
+        });
+    }
+    for pass_catch_all in [false, true] {
+        for info in flatten_fields {
+            let binding = &info.binding;
+            let ty = info.ty;
+            let cond = if pass_catch_all {
+                quote! { <#ty as #flatten_trait>::IS_CATCH_ALL }
+            } else {
+                quote! { !<#ty as #flatten_trait>::IS_CATCH_ALL }
+            };
+            if collect_all {
+                let parse_all = mode.flatten_parse_all_fn(krate, ty);
+                stmts.push(quote! {
+                    if #cond {
+                        match #parse_all(__dec) {
+                            ::core::result::Result::Ok(__v) => {
+                                #binding = ::core::option::Option::Some(__v);
+                            }
+                            ::core::result::Result::Err(__es) => {
+                                __errors.extend(__es);
+                            }
+                        }
+                    }
+                });
+            } else {
+                let parse_fn = mode.flatten_parse_fn(krate, ty);
+                stmts.push(quote! {
+                    if #cond {
+                        #binding = ::core::option::Option::Some(#parse_fn(__dec)?);
+                    }
+                });
+            }
+        }
+    }
+    for info in flatten_fields {
+        let binding = &info.binding;
+        if collect_all {
+            unwrap_stmts.push(quote! {
+                let ::core::option::Option::Some(#binding) = #binding else {
+                    return ::core::result::Result::Err(#krate::DecodeErrors::new(__errors));
+                };
+            });
+        } else {
+            stmts.push(quote! {
+                let ::core::option::Option::Some(#binding) = #binding else {
+                    ::core::unreachable!("flattened field decoded in pass 1 or pass 2");
+                };
+            });
+        }
+    }
+    stmts
+}
+
+fn emit_deny_unknown_const(
     container_deny: bool,
-    flatten_types: &[&Type],
+    flatten_fields: &[FlattenFieldInfo<'_>],
     mode: DecodeMode,
     krate: &TokenStream,
 ) -> TokenStream {
     if container_deny {
         return quote! { true };
     }
-    if flatten_types.is_empty() {
+    if flatten_fields.is_empty() {
         return quote! { false };
     }
     let flatten_trait = mode.flatten_trait_path(krate);
-    let checks = flatten_types
-        .iter()
-        .map(|ty| quote! { <#ty as #flatten_trait>::DENY_UNKNOWN_FIELDS });
+    let checks = flatten_fields.iter().map(|info| {
+        let ty = info.ty;
+        quote! { <#ty as #flatten_trait>::DENY_UNKNOWN_FIELDS }
+    });
+    quote! { #(#checks)||* }
+}
+
+fn emit_is_catch_all_const(
+    flatten_fields: &[FlattenFieldInfo<'_>],
+    mode: DecodeMode,
+    krate: &TokenStream,
+) -> TokenStream {
+    if flatten_fields.is_empty() {
+        return quote! { false };
+    }
+    let flatten_trait = mode.flatten_trait_path(krate);
+    let checks = flatten_fields.iter().map(|info| {
+        let ty = info.ty;
+        quote! { <#ty as #flatten_trait>::IS_CATCH_ALL }
+    });
+    quote! { #(#checks)||* }
+}
+
+fn emit_deny_unknown_runtime(
+    container_deny: bool,
+    flatten_fields: &[FlattenFieldInfo<'_>],
+    mode: DecodeMode,
+    collect_all: bool,
+    krate: &TokenStream,
+) -> TokenStream {
+    if container_deny {
+        return quote! { true };
+    }
+    if flatten_fields.is_empty() {
+        return quote! { false };
+    }
+    let flatten_trait = mode.flatten_trait_path(krate);
+    let checks = flatten_fields.iter().map(|info| {
+        let ty = info.ty;
+        let ty_span = ty.span();
+        let binding = &info.binding;
+        if collect_all {
+            quote_spanned! { ty_span =>
+                <#ty as #flatten_trait>::DENY_UNKNOWN_FIELDS
+                    || #binding.as_ref().is_some_and(<#ty as #flatten_trait>::deny_unknown_fields)
+            }
+        } else {
+            quote_spanned! { ty_span => <#ty as #flatten_trait>::deny_unknown_fields(&#binding) }
+        }
+    });
     quote! { #(#checks)||* }
 }
 
@@ -1381,8 +1792,23 @@ fn emit_flatten_from_impl(
     let ff = build_named_record_codegen(named, attrs, mode, false, krate)?;
     let all = build_named_record_codegen(named, attrs, mode, true, krate)?;
     let deny_const =
-        emit_deny_unknown_expr(attrs.deny_unknown_fields, &ff.flatten_types, mode, krate);
+        emit_deny_unknown_const(attrs.deny_unknown_fields, &ff.flatten_fields, mode, krate);
+    let catch_all_const = emit_is_catch_all_const(&ff.flatten_fields, mode, krate);
     let flatten_trait = mode.flatten_trait_path(krate);
+
+    let deny_self_body = if attrs.deny_unknown_fields {
+        quote! { true }
+    } else if ff.flatten_fields.is_empty() {
+        quote! { false }
+    } else {
+        let checks = ff.flatten_fields.iter().map(|info| {
+            let f_ident = info.field_ident;
+            let ty = info.ty;
+            let ty_span = ty.span();
+            quote_spanned! { ty_span => <#ty as #flatten_trait>::deny_unknown_fields(&self.#f_ident) }
+        });
+        quote! { #(#checks)||* }
+    };
 
     let direct_keys = &ff.all_direct_keys;
     let has_direct = if direct_keys.is_empty() {
@@ -1391,9 +1817,12 @@ fn emit_flatten_from_impl(
         quote! { __dec.has_unread_any(&[#(#direct_keys),*]) }
     };
     let has_nested: Vec<TokenStream> = ff
-        .flatten_types
+        .flatten_fields
         .iter()
-        .map(|ty| quote! { <#ty as #flatten_trait>::has_any_field(__dec) })
+        .map(|info| {
+            let ty = info.ty;
+            quote! { <#ty as #flatten_trait>::has_any_field(__dec) }
+        })
         .collect();
     let has_any_body = if has_nested.is_empty() {
         has_direct
@@ -1427,10 +1856,15 @@ fn emit_flatten_from_impl(
     Ok(quote! {
         #[automatically_derived]
         impl #impl_generics #flatten_trait for #name #ty_generics #where_clause {
-            const DENY_UNKNOWN_FIELDS: bool = #deny_const;
+            const DENY_UNKNOWN_FIELDS: ::core::primitive::bool = #deny_const;
+            const IS_CATCH_ALL: ::core::primitive::bool = #catch_all_const;
+
+            fn deny_unknown_fields(&self) -> ::core::primitive::bool {
+                #deny_self_body
+            }
 
             #[allow(unused_variables)]
-            fn has_any_field(__dec: &#dec_ty) -> bool {
+            fn has_any_field(__dec: &#dec_ty) -> ::core::primitive::bool {
                 #has_any_body
             }
 
@@ -1472,10 +1906,11 @@ fn expand_from_fln_named_fields(
     krate: &TokenStream,
 ) -> syn::Result<TokenStream> {
     let codegen = build_named_record_codegen(named, container, mode, collect_all, krate)?;
-    let deny_expr = emit_deny_unknown_expr(
+    let deny_expr = emit_deny_unknown_runtime(
         container.deny_unknown_fields,
-        &codegen.flatten_types,
+        &codegen.flatten_fields,
         mode,
+        collect_all,
         krate,
     );
 
@@ -1734,10 +2169,15 @@ fn emit_value_decode(
 ) -> TokenStream {
     if let Some(with_mod) = &attrs.with {
         let with_fn = mode.with_parse_fn(with_mod);
-        if collect_all {
-            quote! { #with_fn(#val_expr).map_err(#krate::DecodeErrors::from) }
+        let decoded = if mode.is_spanned() {
+            quote! { #with_fn(#val_expr).map_err(|__e| __e.with_span_if_missing(#val_expr.span)) }
         } else {
             quote! { #with_fn(#val_expr) }
+        };
+        if collect_all {
+            quote! { #decoded.map_err(#krate::DecodeErrors::from) }
+        } else {
+            decoded
         }
     } else if collect_all {
         let parse_all = mode.parse_all_fn(krate);
@@ -1759,13 +2199,13 @@ fn emit_match_con(
     if !collect_all {
         return if mode.is_spanned() {
             quote! {
-                #krate::with_spanned_qualified_constructor(&[#(#module),*], #con, value, |__args| {
+                #krate::with_spanned_qualified_constructor(&[#(#module),*], #con, __value, |__args| {
                     #body
                 })
             }
         } else {
             quote! {
-                #krate::with_qualified_constructor(&[#(#module),*], #con, value, |__args| {
+                #krate::with_qualified_constructor(&[#(#module),*], #con, __value, |__args| {
                     #body
                 })
             }
@@ -1773,33 +2213,30 @@ fn emit_match_con(
     }
 
     let expected_name = format_full_con(module, con);
-    let wrong_con_err = emit_decode_err(
-        &quote! {
+    let expected_label = format!("constructor `{expected_name}`");
+    let wrong_con_err = {
+        let msg = quote! {
             ::std::format!(
                 "unexpected constructor `{}`; expected `{}`",
                 __con.full_name(),
                 #expected_name
             )
-        },
-        mode,
-        true,
-        krate,
-    );
-    let expected_label = format!("constructor `{expected_name}`");
+        };
+        let err = if mode.is_spanned() {
+            quote! { #krate::DecodeError::new(#msg).with_expected([#expected_label]).with_span(__value.span) }
+        } else {
+            quote! { #krate::DecodeError::new(#msg).with_expected([#expected_label]) }
+        };
+        quote! { ::core::result::Result::Err(#krate::DecodeErrors::from(#err)) }
+    };
     let wrong_kind_err = emit_unexpected_err(&expected_label, mode, true, krate);
+    let path_check = emit_module_path_check(module, mode);
 
     if mode.is_spanned() {
-        let expected_len = module.len();
         quote! {
-            match &value.kind {
+            match &__value.kind {
                 #krate::SpannedValueKind::Constructor(__con)
-                    if __con.name.get_ref() == #con
-                        && __con.path.len() == #expected_len
-                        && __con
-                            .path
-                            .iter()
-                            .zip([#(#module),*])
-                            .all(|(__seg, __exp)| __seg.get_ref() == __exp) =>
+                    if __con.name.get_ref() == #con && #path_check =>
                 {
                     let __args = __con.args.as_slice();
                     #body
@@ -1809,18 +2246,9 @@ fn emit_match_con(
             }
         }
     } else {
-        let expected_len = module.len();
         quote! {
-            match value {
-                #krate::Value::Constructor(__con)
-                    if __con.name == #con
-                        && __con.path.len() == #expected_len
-                        && __con
-                            .path
-                            .iter()
-                            .zip([#(#module),*])
-                            .all(|(__seg, __exp)| __seg == __exp) =>
-                {
+            match __value {
+                #krate::Value::Constructor(__con) if __con.name == #con && #path_check => {
                     let __args = __con.args.as_slice();
                     #body
                 }
@@ -1838,7 +2266,7 @@ fn emit_decode_err(
     krate: &TokenStream,
 ) -> TokenStream {
     let err = if mode.is_spanned() {
-        quote! { #krate::DecodeError::new(#msg_expr).with_span(value.span) }
+        quote! { #krate::DecodeError::new(#msg_expr).with_span(__value.span) }
     } else {
         quote! { #krate::DecodeError::new(#msg_expr) }
     };
@@ -1856,9 +2284,9 @@ fn emit_unexpected_err(
     krate: &TokenStream,
 ) -> TokenStream {
     let err = if mode.is_spanned() {
-        quote! { #krate::DecodeError::unexpected_spanned(value, #expected_label) }
+        quote! { #krate::DecodeError::unexpected_spanned(__value, #expected_label) }
     } else {
-        quote! { #krate::DecodeError::unexpected(value, #expected_label) }
+        quote! { #krate::DecodeError::unexpected(__value, #expected_label) }
     };
     if collect_all {
         quote! { ::core::result::Result::Err(#krate::DecodeErrors::from(#err)) }
@@ -1940,12 +2368,23 @@ fn parse_container_attrs(attrs: &[Attribute], is_enum: bool) -> syn::Result<Cont
         }
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("deny_unknown_fields") {
+                if out.deny_unknown_fields {
+                    return Err(meta.error("duplicate `deny_unknown_fields` attribute"));
+                }
                 out.deny_unknown_fields = true;
+                out.deny_unknown_fields_span = Some(
+                    meta.path
+                        .get_ident()
+                        .map_or_else(Span::call_site, Ident::span),
+                );
                 return Ok(());
             }
             if meta.path.is_ident("transparent") {
                 if is_enum {
                     return Err(meta.error("`transparent` attribute applies to structs, not enums"));
+                }
+                if out.transparent {
+                    return Err(meta.error("duplicate `transparent` attribute"));
                 }
                 out.transparent = true;
                 out.transparent_span = Some(
@@ -1990,6 +2429,7 @@ fn parse_container_attrs(attrs: &[Attribute], is_enum: bool) -> syn::Result<Cont
                 }
                 let lit: LitStr = meta.value()?.parse()?;
                 out.rename_all = Some(RenameRule::parse(&lit.value(), lit.span())?);
+                out.rename_all_span = Some(lit.span());
                 return Ok(());
             }
             if meta.path.is_ident("crate") {
@@ -2052,6 +2492,9 @@ fn parse_field_attrs(
                 return Ok(());
             }
             if meta.path.is_ident("skip") {
+                if out.skip {
+                    return Err(meta.error("duplicate `skip` attribute"));
+                }
                 out.skip = true;
                 return Ok(());
             }
@@ -2070,6 +2513,9 @@ fn parse_field_attrs(
             if meta.path.is_ident("flatten") {
                 if !is_named {
                     return Err(meta.error("`flatten` attribute applies only to named fields"));
+                }
+                if out.flatten {
+                    return Err(meta.error("duplicate `flatten` attribute"));
                 }
                 out.flatten = true;
                 return Ok(());
@@ -2205,14 +2651,20 @@ fn to_snake_case(s: &str) -> String {
 
 fn to_camel_case(s: &str) -> String {
     let leading_underscores = s.bytes().take_while(|&b| b == b'_').count();
-    let rest = &s[leading_underscores..];
+    let trimmed_lead = &s[leading_underscores..];
+    let trailing_underscores = trimmed_lead
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'_')
+        .count();
+    let core = &trimmed_lead[..trimmed_lead.len() - trailing_underscores];
     let mut out = String::with_capacity(s.len());
     for _ in 0..leading_underscores {
         out.push('_');
     }
     let mut upper_next = false;
     let mut started = false;
-    for ch in rest.chars() {
+    for ch in core.chars() {
         if ch == '_' {
             upper_next = started;
         } else if upper_next {
@@ -2226,13 +2678,23 @@ fn to_camel_case(s: &str) -> String {
             out.push(ch);
         }
     }
+    for _ in 0..trailing_underscores {
+        out.push('_');
+    }
     out
 }
 
 fn to_pascal_case(s: &str) -> String {
+    let leading_underscores = s.bytes().take_while(|&b| b == b'_').count();
+    let rest = &s[leading_underscores..];
     let mut out = String::with_capacity(s.len());
+    if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        for _ in 0..leading_underscores {
+            out.push('_');
+        }
+    }
     let mut upper_next = true;
-    for ch in s.chars() {
+    for ch in rest.chars() {
         if ch == '_' {
             upper_next = true;
         } else if upper_next {

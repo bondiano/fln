@@ -261,14 +261,27 @@ fn try_encode_u128_pointer_ints_and_wide_tuples() {
         Ok("(1, true)".to_owned()),
     );
 
-    // u128 encodes as Int within i128::MAX and BigInt above i128::MAX.
+    // u128 encodes as Int within u64::MAX and BigInt above u64::MAX.
     let small_u128 = 42_u128;
     assert_eq!(encode_text(&small_u128), "42");
     assert_eq!(decode_text::<u128>("u128_s", "42"), Ok(42));
     assert_eq!(decode_text::<u128>("u128_big", "42n"), Ok(42));
+    let above_u64 = u128::from(u64::MAX) + 1;
+    assert_eq!(
+        try_encode_text(&above_u64, RenderMode::StrictFlick),
+        Ok(format!("{above_u64}n")),
+    );
+    assert_eq!(
+        decode_text::<u128>("u128_above_u64", &encode_text(&above_u64)),
+        Ok(above_u64),
+    );
     let huge_u128 = u128::MAX;
     let huge_text = encode_text(&huge_u128);
     assert!(huge_text.ends_with('n'));
+    assert_eq!(
+        try_encode_text(&huge_u128, RenderMode::StrictFlick),
+        Ok(huge_text.clone()),
+    );
     assert_eq!(decode_text::<u128>("u128_max", &huge_text), Ok(huge_u128));
     assert!(decode_text::<u128>("u128_neg", "-1").is_err());
 
@@ -523,4 +536,59 @@ fn std_and_ast_type_codecs_parity() {
     );
     let spanned_num = Spanned::new(42_i32, Span::new(0, 2));
     assert_eq!(spanned_num.to_fln(), Value::Int(42));
+}
+
+#[test]
+fn combine_symmetry_constructor_expected_non_finite_floats_and_leap_seconds() {
+    // `DecodeError::combine` is symmetric on path depth and does not merge across distinct paths.
+    let shallow = fln::DecodeError::new("shallow").with_expected(["int"]);
+    let deep = fln::DecodeError::new("deep")
+        .with_expected(["string"])
+        .in_field("name");
+    assert_eq!(shallow.clone().combine(deep.clone()), deep);
+    assert_eq!(deep.clone().combine(shallow), deep);
+
+    let field_a = fln::DecodeError::new("err a")
+        .with_expected(["int"])
+        .in_field("a");
+    let field_b = fln::DecodeError::new("err b")
+        .with_expected(["bool"])
+        .in_field("b");
+    assert_eq!(field_a.combine(field_b.clone()), field_b);
+
+    // `with_constructor` attaches expected constructor labels on mismatch so `alt` merges them.
+    let c_val = Value::unit_constructor("Baz");
+    let alt_err = fln::alt(with_constructor("Foo", &c_val, |_| Ok(())), || {
+        with_constructor("Bar", &c_val, |_| Ok(()))
+    })
+    .expect_err("neither Foo nor Bar");
+    assert_eq!(
+        alt_err.expected(),
+        &["constructor `Foo`", "constructor `Bar`"]
+    );
+
+    // Non-finite `f64` and overflowing `f32` via `FromFln` / `with_fractional` are rejected.
+    assert!(from_fln::<f64>(&Value::Float(Float::new(f64::NAN))).is_err());
+    assert!(from_fln::<f64>(&Value::Float(Float::new(f64::INFINITY))).is_err());
+    assert!(fln::with_fractional::<f32, _>(&Value::Float(Float::new(1e308)), Ok).is_err());
+    assert!(fln::with_fractional::<f64, _>(&Value::Float(Float::new(f64::NAN)), Ok).is_err());
+
+    // Leap-second RFC 3339 timestamps round-trip cleanly without bogus `.1Z` fractional digits.
+    #[cfg(feature = "chrono")]
+    {
+        use chrono::{DateTime, Utc};
+
+        for raw in [
+            "2016-12-31T23:59:60Z",
+            "2016-12-31T23:59:60.5Z",
+            "2016-12-31T23:59:60.05Z",
+        ] {
+            let dt = DateTime::parse_from_rfc3339(raw)
+                .expect("valid leap second")
+                .with_timezone(&Utc);
+            let encoded = encode_text(&dt);
+            assert_eq!(encoded, format!(r#"Instant "{raw}""#));
+            assert_eq!(decode_text::<DateTime<Utc>>("leap", &encoded), Ok(dt));
+        }
+    }
 }

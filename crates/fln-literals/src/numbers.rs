@@ -241,21 +241,56 @@ pub fn scan_number_recover(
 ) -> ScannedNumber {
     let bytes = src.as_bytes();
     if bytes.get(start) == Some(&b'.') && bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
-        let rest = scan_number_body(src, start + 1, &mut on_error);
-        let kind = NumberKind::Float { suffix: None };
-        on_error(NumberError {
-            start,
-            end: rest.end,
-            token_end: rest.end,
-            kind: NumberErrorKind::LeadingDot,
-            number_kind: kind,
-        });
-        return ScannedNumber {
-            end: rest.end,
-            kind,
-        };
+        return scan_leading_dot_recover(src, start, &mut on_error);
     }
     scan_number_body(src, start, &mut on_error)
+}
+
+fn scan_leading_dot_recover(
+    src: &str,
+    start: usize,
+    on_error: &mut impl FnMut(NumberError),
+) -> ScannedNumber {
+    let bytes = src.as_bytes();
+    let mut pos = start + 1;
+    let mut problem: Option<(usize, usize, NumberErrorKind)> = None;
+
+    scan_decimal_digits(bytes, &mut pos, &mut problem);
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        pos += 1;
+        if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+            pos += 1;
+        }
+        if !scan_decimal_digits(bytes, &mut pos, &mut problem) {
+            problem.get_or_insert((start + 1, pos, NumberErrorKind::MissingExponentDigits));
+        }
+    }
+
+    let kind = if bytes.get(pos).copied().is_some_and(is_ident_byte) {
+        scan_suffix(src, start, &mut pos, Radix::Decimal, false, &mut problem)
+    } else {
+        NumberKind::Float { suffix: None }
+    };
+
+    if let Some((err_start, err_end, err_kind)) = problem {
+        on_error(NumberError {
+            start: err_start,
+            end: err_end,
+            token_end: pos,
+            kind: err_kind,
+            number_kind: kind,
+        });
+    }
+
+    on_error(NumberError {
+        start,
+        end: pos,
+        token_end: pos,
+        kind: NumberErrorKind::LeadingDot,
+        number_kind: kind,
+    });
+
+    ScannedNumber { end: pos, kind }
 }
 
 fn scan_number_body(
@@ -629,11 +664,67 @@ pub fn is_integer_literal(text: &str) -> bool {
     }
 }
 
+#[inline]
+fn is_valid_decimal_float_stem(stem: &str, suffix: Option<NumSuffix>) -> bool {
+    let bytes = stem.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    let mut pos = 0_usize;
+    let mut has_frac_or_exp = false;
+    while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    if bytes.get(pos) == Some(&b'.') {
+        if bytes[pos - 1] == b'_' {
+            return false;
+        }
+        has_frac_or_exp = true;
+        pos += 1;
+        let frac_start = pos;
+        if !bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return false;
+        }
+    }
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        if bytes[pos - 1] == b'_' {
+            return false;
+        }
+        has_frac_or_exp = true;
+        pos += 1;
+        if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+            pos += 1;
+        }
+        if !bytes.get(pos).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+            pos += 1;
+        }
+    }
+    if pos != bytes.len() {
+        return false;
+    }
+    if has_frac_or_exp && suffix.is_some_and(|s| !s.is_fractional()) {
+        return false;
+    }
+    true
+}
+
 /// Decodes a Flick numeric token as an IEEE 754 `f64` (rounding radix literals to nearest-even).
 pub fn number_value(text: &str) -> Option<f64> {
-    let (stem, _) = split_number_suffix(text);
+    let (stem, suffix) = split_number_suffix(text);
     let mut buf = [0_u8; CLEAN_STACK_BUF];
     if let Some((base, rest)) = radix(stem) {
+        if suffix.is_some_and(NumSuffix::is_fractional) {
+            return None;
+        }
         let cleaned = clean_digits(rest, &mut buf);
         if !is_clean_radix_digits(&cleaned, base) {
             return None;
@@ -642,9 +733,13 @@ pub fn number_value(text: &str) -> Option<f64> {
             clippy::cast_precision_loss,
             reason = "u128 -> f64 rounds to nearest-even, matching JS/Flick semantics"
         )]
-        u128::from_str_radix(&cleaned, base).ok().map(|v| v as f64)
+        if let Ok(v) = u128::from_str_radix(&cleaned, base) {
+            return Some(v as f64);
+        }
+        let decimal = radix_digits_to_decimal(base, &cleaned)?;
+        decimal.parse().ok()
     } else {
-        if !stem.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        if !is_valid_decimal_float_stem(stem, suffix) {
             return None;
         }
         let cleaned = clean_digits(stem, &mut buf);
@@ -654,9 +749,12 @@ pub fn number_value(text: &str) -> Option<f64> {
 
 /// Decodes a Flick numeric token directly into IEEE 754 `f32` without double-rounding.
 pub fn float32_value(text: &str) -> Option<f32> {
-    let (stem, _) = split_number_suffix(text);
+    let (stem, suffix) = split_number_suffix(text);
     let mut buf = [0_u8; CLEAN_STACK_BUF];
     if let Some((base, rest)) = radix(stem) {
+        if suffix.is_some_and(NumSuffix::is_fractional) {
+            return None;
+        }
         let cleaned = clean_digits(rest, &mut buf);
         if !is_clean_radix_digits(&cleaned, base) {
             return None;
@@ -665,9 +763,13 @@ pub fn float32_value(text: &str) -> Option<f32> {
             clippy::cast_precision_loss,
             reason = "single rounding to binary32 matches IEEE 754 / Flick semantics"
         )]
-        u128::from_str_radix(&cleaned, base).ok().map(|v| v as f32)
+        if let Ok(v) = u128::from_str_radix(&cleaned, base) {
+            return Some(v as f32);
+        }
+        let decimal = radix_digits_to_decimal(base, &cleaned)?;
+        decimal.parse().ok()
     } else {
-        if !stem.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        if !is_valid_decimal_float_stem(stem, suffix) {
             return None;
         }
         let cleaned = clean_digits(stem, &mut buf);
@@ -725,8 +827,35 @@ pub fn bigint_digits(text: &str) -> String {
     if !text.as_bytes().contains(&b'_') {
         return text.to_owned();
     }
+    let (sign, body) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text),
+    };
+    if let Some((base, rest)) = radix(body) {
+        let prefix = match base {
+            2 => "0b",
+            8 => "0o",
+            16 => "0x",
+            _ => "",
+        };
+        let mut out = String::with_capacity(text.len());
+        out.push_str(sign);
+        out.push_str(prefix);
+        for ch in rest.chars() {
+            if ch != '_' {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    // Preserve non-decimal characters untouched so malformed inputs like `0_x_1`
+    // are not accidentally collapsed into valid radix prefixes.
+    if !body.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    out.push_str(sign);
+    for ch in body.chars() {
         if ch != '_' {
             out.push(ch);
         }
@@ -806,6 +935,10 @@ pub fn bigint_to_decimal(digits: &str) -> Option<String> {
         });
     }
 
+    radix_digits_to_decimal(base, body)
+}
+
+fn radix_digits_to_decimal(base: u32, body: &str) -> Option<String> {
     let mut limbs: Vec<u32> = Vec::new();
     let base_u64 = u64::from(base);
     for ch in body.chars() {
@@ -1011,6 +1144,59 @@ mod tests {
         assert_eq!(
             bigint_signed_digits_value("170141183460469231731687303715884105728"),
             None,
+        );
+
+        // Malformed radix prefixes with underscores must NOT be collapsed into valid radix prefixes.
+        for bad in ["0_x_1n", "0_b_101n", "0_o_77n"] {
+            let digits = bigint_digits(bad);
+            assert_eq!(bigint_to_decimal(&digits), None, "{bad} -> {digits}");
+            assert_eq!(bigint_value(bad), None, "{bad}");
+        }
+
+        // `number_value` and `float32_value` reject invalid suffixes/stems and decode >2^128 radix ints.
+        for bad in ["1.5i32", "0b10f32", "0o10f32", "1.", "1_._e_+_5", "0xFFi32"] {
+            if bad != "0xFFi32" {
+                assert_eq!(number_value(bad), None, "number_value({bad})");
+                assert_eq!(float32_value(bad), None, "float32_value({bad})");
+            }
+        }
+        assert_eq!(number_value("0xFFi32"), Some(255.0));
+        let hex_pow128 = "0x1_0000_0000_0000_0000_0000_0000_0000_0000";
+        assert_eq!(
+            number_value(hex_pow128),
+            Some(340_282_366_920_938_463_463_374_607_431_768_211_456.0)
+        );
+        // 2^128 overflows `f32::MAX` (rounding to IEEE 754 +inf), while 2^127 is exact in `f32`.
+        assert_eq!(float32_value(hex_pow128), Some(f32::INFINITY));
+        assert_eq!(
+            float32_value("0x8000_0000_0000_0000_0000_0000_0000_0000"),
+            Some(170_141_183_460_469_231_731_687_303_715_884_105_728.0_f32)
+        );
+
+        // `.05` reports only LeadingDot (not bogus LeadingZero); `.0xFF` does not scan as hex.
+        let mut errs = Vec::new();
+        let scanned = scan_number_recover(".05", 0, |e| errs.push(e));
+        assert_eq!(scanned.end, 3);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].kind, NumberErrorKind::LeadingDot);
+
+        let mut errs_hex = Vec::new();
+        let scanned_hex = scan_number_recover(".0xFF", 0, |e| errs_hex.push(e));
+        assert_eq!(scanned_hex.kind, NumberKind::Float { suffix: None });
+        assert!(
+            errs_hex
+                .iter()
+                .any(|e| e.kind == NumberErrorKind::LeadingDot)
+        );
+        assert!(
+            errs_hex
+                .iter()
+                .any(|e| e.kind == NumberErrorKind::InvalidSuffix)
+        );
+        assert!(
+            !errs_hex
+                .iter()
+                .any(|e| e.kind == NumberErrorKind::LeadingZero)
         );
     }
 }

@@ -115,6 +115,43 @@ fn check_valid_invalid_strict_flick_and_limits() {
     // Depth limit enforcement.
     let deep = run_with_stdin(&["check", "--max-depth", "2"], "[[[1]]]");
     assert!(!deep.status.success());
+
+    // Input size limit is enforced before full buffering on both stdin and files.
+    let big_stdin = run_with_stdin(
+        &["check", "--max-input-size", "16"],
+        "{ a = \"01234567890123456789\" }",
+    );
+    assert!(!big_stdin.status.success());
+    assert!(
+        String::from_utf8_lossy(&big_stdin.stderr).contains("exceeds limit"),
+        "got: {}",
+        String::from_utf8_lossy(&big_stdin.stderr)
+    );
+
+    let big_file = temp_file("too_big.fln", "{ a = \"01234567890123456789\" }");
+    let big_file_out = fln_bin()
+        .args(["check", "--max-input-size", "16"])
+        .arg(&big_file)
+        .output()
+        .expect("check oversized file");
+    assert!(!big_file_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&big_file_out.stderr).contains("exceeds limit"),
+        "got: {}",
+        String::from_utf8_lossy(&big_file_out.stderr)
+    );
+    let _ = fs::remove_file(big_file);
+
+    // Many errors in one string render linearly with shared LineIndex.
+    let mut many_esc = String::with_capacity(4_002);
+    many_esc.push('"');
+    for _ in 0..2_000 {
+        many_esc.push_str("\\q");
+    }
+    many_esc.push('"');
+    let esc_out = run_with_stdin(&["check"], &many_esc);
+    assert!(!esc_out.status.success());
+    assert!(String::from_utf8_lossy(&esc_out.stderr).contains("<stdin>:1:2"));
 }
 
 #[test]
@@ -149,4 +186,8 @@ fn to_json_and_from_json_round_trip_and_errors() {
     let bad_json = run_with_stdin(&["from-json"], "{ bad json");
     assert!(!bad_json.status.success());
     assert!(String::from_utf8_lossy(&bad_json.stderr).contains("invalid JSON"));
+
+    // Arbitrary-precision BigInt outside u128 fails cleanly in `to-json` rather than turning into a string.
+    let huge_big = run_with_stdin(&["to-json"], "1234567890123456789012345678901234567890n");
+    assert!(!huge_big.status.success());
 }

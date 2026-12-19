@@ -68,18 +68,24 @@ jobs:
           crates=(fln-literals fln-ast fln-macros fln fln-cli)
           for crate in "${crates[@]}"; do
             echo "=== Publishing ${crate} v${version} ==="
-            if cargo info "${crate}@${version}" >/dev/null 2>&1; then
+            if cargo info --registry crates-io "${crate}@${version}" >/dev/null 2>&1; then
               echo "${crate} v${version} is already published on crates.io, skipping"
               continue
             fi
             cargo publish -p "$crate"
+            published=false
             for attempt in $(seq 1 30); do
-              if cargo info "${crate}@${version}" >/dev/null 2>&1; then
+              if cargo info --registry crates-io "${crate}@${version}" >/dev/null 2>&1; then
+                published=true
                 break
               fi
               echo "Waiting for ${crate} v${version} on crates.io index (attempt ${attempt}/30)..."
               sleep 5
             done
+            if [ "$published" != "true" ]; then
+              echo "Timed out waiting for ${crate} v${version} on crates.io index" >&2
+              exit 1
+            fi
           done
 
       - name: Create GitHub Release from CHANGELOG.md
@@ -92,7 +98,7 @@ jobs:
           version="${{ steps.version.outputs.version }}"
           tag="v${version}"
           notes=$(awk -v ver="$version" '
-            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            index($0, "## [" ver "]") == 1 { found=1; next }
             found && /^## \[/ { exit }
             found { print }
           ' CHANGELOG.md)

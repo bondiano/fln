@@ -138,10 +138,10 @@ pub use fln_ast::{
     parse_spanned_recover_with_limits, parse_spanned_with_limits, parse_text,
     parse_text_with_limits, pretty_spanned_text, pretty_spanned_text_with_options,
     pretty_spanned_value, pretty_spanned_with_header, pretty_text, pretty_text_with_options,
-    pretty_value, pretty_with_header, render_diagnostic, render_spanned_text, render_text,
-    try_pretty_spanned_text, try_pretty_spanned_with_header, try_pretty_text,
-    try_pretty_with_header, try_render_spanned_text, try_render_text, validate_renderable,
-    validate_spanned_renderable,
+    pretty_value, pretty_with_header, render_diagnostic, render_diagnostic_with_index,
+    render_spanned_text, render_text, try_pretty_spanned_text, try_pretty_spanned_with_header,
+    try_pretty_text, try_pretty_with_header, try_render_spanned_text, try_render_text,
+    validate_renderable, validate_spanned_renderable,
 };
 /// Derives [`ToFln`] for structs and enums.
 ///
