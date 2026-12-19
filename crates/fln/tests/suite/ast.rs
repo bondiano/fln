@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use fln::literals::{NumSuffix, is_valid_con, is_valid_record_field};
 use fln::{
     BigInt, Doc, FLICK_LINE_WIDTH, Float, LayoutOptions, PageWidth, Parser, RenderError,
-    RenderMode, Span, SpannedValueKind, Value, mk_list, mk_record, mk_tuple, parse_spanned,
-    parse_spanned_recover, parse_text, pretty_spanned_text, pretty_text, pretty_text_with_options,
-    pretty_with_header, render_spanned_text, render_text, try_pretty_text, try_render_text,
+    RenderMode, Span, Spanned, SpannedField, SpannedValue, SpannedValueKind, Value, mk_list,
+    mk_record, mk_tuple, parse_spanned, parse_spanned_recover, parse_text, pretty_spanned_text,
+    pretty_text, pretty_text_with_options, pretty_with_header, render_spanned_text, render_text,
+    try_pretty_spanned_text, try_pretty_text, try_render_spanned_text, try_render_text,
 };
 use proptest::prelude::*;
 
@@ -414,6 +415,86 @@ fn float_finiteness_strict_rendering_and_ordering() {
 
     assert!(BigInt::from(-10_i32) < BigInt::from(-2_i32));
     assert!(BigInt::from(2_i32) < BigInt::from(10_i32));
+}
+
+#[test]
+fn strict_rendering_validates_record_fields_and_constructors() {
+    // Invalid record keys (keywords, numbered placeholders, kebab-case, empty) are rejected.
+    for bad_key in ["type", "_", "_1", "_01", "_256", "bad-key", ""] {
+        let rec = mk_record([(bad_key, Value::Int(1))]);
+        assert_eq!(
+            try_render_text(&rec, RenderMode::Fln),
+            Err(RenderError::InvalidRecordField(bad_key.to_owned())),
+            "Fln mode should reject record key {bad_key:?}"
+        );
+        assert_eq!(
+            try_render_text(&rec, RenderMode::StrictFlick),
+            Err(RenderError::InvalidRecordField(bad_key.to_owned())),
+            "StrictFlick mode should reject record key {bad_key:?}"
+        );
+    }
+    // Valid Flick record labels (including the 4 record-label keywords) succeed.
+    let valid_rec = mk_record([
+        ("orelse", Value::Int(1)),
+        ("catch", Value::Int(2)),
+        ("echo", Value::Int(3)),
+        ("todo", Value::Int(4)),
+        ("_1_value", Value::Int(5)),
+        ("Host", Value::Int(6)),
+    ]);
+    assert!(try_render_text(&valid_rec, RenderMode::StrictFlick).is_ok());
+
+    // Invalid constructor names and module path segments are rejected.
+    for bad_con in ["lower", "_Con", "Bad-Name", "123", ""] {
+        let bad_name = Value::unit_constructor(bad_con);
+        assert_eq!(
+            try_render_text(&bad_name, RenderMode::StrictFlick),
+            Err(RenderError::InvalidConstructorName(bad_con.to_owned())),
+        );
+        let bad_seg = Value::qualified_constructor([bad_con], "Ok", []);
+        assert_eq!(
+            try_render_text(&bad_seg, RenderMode::Fln),
+            Err(RenderError::InvalidConstructorName(bad_con.to_owned())),
+        );
+    }
+
+    // Spanned fallible rendering also rejects duplicate fields and strict int bounds.
+    let dup_spanned = SpannedValue::new(
+        SpannedValueKind::Record(vec![
+            SpannedField {
+                name: Spanned::new("a".to_owned(), Span::new(2, 3)),
+                value: SpannedValue::new(
+                    SpannedValueKind::Int {
+                        value: 1,
+                        suffix: None,
+                    },
+                    Span::new(6, 7),
+                ),
+                span: Span::new(2, 7),
+            },
+            SpannedField {
+                name: Spanned::new("a".to_owned(), Span::new(9, 10)),
+                value: SpannedValue::new(
+                    SpannedValueKind::Int {
+                        value: 2,
+                        suffix: None,
+                    },
+                    Span::new(13, 14),
+                ),
+                span: Span::new(9, 14),
+            },
+        ]),
+        Span::new(0, 16),
+    );
+    assert_eq!(
+        try_render_spanned_text(&dup_spanned, RenderMode::Fln),
+        Err(RenderError::DuplicateRecordField("a".to_owned())),
+    );
+    let parsed_ok = parse_spanned("ok.fln", "App.Config { a = 1i8 }").expect("valid");
+    assert_eq!(
+        try_pretty_spanned_text(&parsed_ok, LayoutOptions::flick(), RenderMode::StrictFlick),
+        Ok("App.Config { a = 1i8 }".to_owned()),
+    );
 }
 
 #[test]

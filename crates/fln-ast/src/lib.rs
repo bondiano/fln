@@ -23,7 +23,8 @@ pub use printer::{
     DEFAULT_LINE_WIDTH, Doc, FLICK_LINE_WIDTH, LayoutOptions, PageWidth, RenderError, RenderMode,
     pretty_spanned_text, pretty_spanned_text_with_options, pretty_spanned_value, pretty_text,
     pretty_text_with_options, pretty_value, pretty_with_header, render_spanned_text, render_text,
-    try_pretty_text, try_render_text, validate_renderable,
+    try_pretty_spanned_text, try_pretty_text, try_render_spanned_text, try_render_text,
+    validate_renderable, validate_spanned_renderable,
 };
 pub use span::{Span, Spanned};
 pub use spanned::{SpannedConstructor, SpannedField, SpannedValue, SpannedValueKind};

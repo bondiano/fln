@@ -7,10 +7,11 @@
 //! and non-nullary constructor applications are automatically parenthesized
 //! when emitted as constructor arguments.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 
-use fln_literals::escape_string;
+use fln_literals::{escape_string, is_valid_con, is_valid_record_field};
 
 use crate::spanned::{SpannedConstructor, SpannedValue, SpannedValueKind};
 use crate::value::{Constructor, Value};
@@ -23,10 +24,14 @@ pub const FLICK_LINE_WIDTH: usize = 100;
 
 const INDENT_WIDTH: usize = 2;
 
-/// Strictness mode for fallible rendering via [`try_render_text`] and [`try_pretty_text`].
+/// Strictness mode for fallible rendering via [`try_render_text`],
+/// [`try_pretty_text`], [`try_render_spanned_text`], and
+/// [`try_pretty_spanned_text`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RenderMode {
-    /// Standard FLN data rendering: rejects non-finite floats (`NaN`, `inf`, `-inf`).
+    /// Standard FLN data rendering: rejects non-finite floats (`NaN`, `inf`,
+    /// `-inf`), invalid record field names, duplicate record fields (on
+    /// [`SpannedValue`]), and invalid constructor names or module segments.
     #[default]
     Fln,
     /// Strict Flick expression rendering: additionally rejects `Value::Int` values
@@ -35,15 +40,24 @@ pub enum RenderMode {
     StrictFlick,
 }
 
-/// Error returned by fallible FLN rendering when a [`Value`] cannot be emitted
-/// as valid Flick/FLN source text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Error returned by fallible FLN rendering when a [`Value`] or [`SpannedValue`]
+/// cannot be emitted as valid Flick/FLN source text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[must_use]
+#[non_exhaustive]
 pub enum RenderError {
     /// A `Value::Float` contained `NaN`, `+inf`, or `-inf`.
     NonFiniteFloat,
     /// Under [`RenderMode::StrictFlick`], a `Value::Int` fell outside `i64::MIN..=u64::MAX`.
     IntOutOfFlickRange(i128),
+    /// A record field name is not a valid FLN/Flick record label (for example a
+    /// reserved keyword, numbered placeholder `_1`, or non-identifier string).
+    InvalidRecordField(String),
+    /// A [`SpannedValue`] record contained two fields with the same name.
+    DuplicateRecordField(String),
+    /// A constructor name or module path segment is not a valid uppercase
+    /// FLN/Flick constructor identifier.
+    InvalidConstructorName(String),
 }
 
 impl fmt::Display for RenderError {
@@ -55,6 +69,17 @@ impl fmt::Display for RenderError {
             Self::IntOutOfFlickRange(n) => write!(
                 f,
                 "integer {n} exceeds Flick fixed-width integer bounds (`i64::MIN..=u64::MAX`); use `BigInt`"
+            ),
+            Self::InvalidRecordField(name) => write!(
+                f,
+                "record field `{name}` is not a valid FLN/Flick record label"
+            ),
+            Self::DuplicateRecordField(name) => {
+                write!(f, "duplicate record field `{name}`")
+            }
+            Self::InvalidConstructorName(name) => write!(
+                f,
+                "constructor segment `{name}` is not a valid FLN/Flick uppercase identifier"
             ),
         }
     }
@@ -220,8 +245,9 @@ impl Doc {
 ///
 /// # Errors
 ///
-/// Returns [`RenderError`] if `value` contains a non-finite float or (under
-/// [`RenderMode::StrictFlick`]) an integer outside `i64::MIN..=u64::MAX`.
+/// Returns [`RenderError`] if `value` contains a non-finite float, an invalid
+/// record field name, an invalid constructor name or module path segment, or
+/// (under [`RenderMode::StrictFlick`]) an integer outside `i64::MIN..=u64::MAX`.
 pub fn validate_renderable(value: &Value, mode: RenderMode) -> Result<(), RenderError> {
     match value {
         Value::Unit | Value::Bool(_) | Value::BigInt(_) | Value::String(_) => Ok(()),
@@ -248,14 +274,97 @@ pub fn validate_renderable(value: &Value, mode: RenderMode) -> Result<(), Render
             Ok(())
         }
         Value::Record(fields) => {
-            for val in fields.values() {
+            for (key, val) in fields {
+                if !is_valid_record_field(key) {
+                    return Err(RenderError::InvalidRecordField(key.clone()));
+                }
                 validate_renderable(val, mode)?;
             }
             Ok(())
         }
         Value::Constructor(con) => {
+            for seg in &con.path {
+                if !is_valid_con(seg) {
+                    return Err(RenderError::InvalidConstructorName(seg.clone()));
+                }
+            }
+            if !is_valid_con(&con.name) {
+                return Err(RenderError::InvalidConstructorName(con.name.clone()));
+            }
             for arg in &con.args {
                 validate_renderable(arg, mode)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validates that a [`SpannedValue`] can be rendered cleanly under `mode`.
+///
+/// # Errors
+///
+/// Returns [`RenderError`] if `value` contains a non-finite float, an invalid
+/// or duplicate record field name, an invalid constructor name or module path
+/// segment, or (under [`RenderMode::StrictFlick`]) an integer outside
+/// `i64::MIN..=u64::MAX`.
+pub fn validate_spanned_renderable(
+    value: &SpannedValue,
+    mode: RenderMode,
+) -> Result<(), RenderError> {
+    match &value.kind {
+        SpannedValueKind::Unit
+        | SpannedValueKind::Bool(_)
+        | SpannedValueKind::BigInt(_)
+        | SpannedValueKind::String(_) => Ok(()),
+        SpannedValueKind::Int { value, .. } => {
+            if mode == RenderMode::StrictFlick
+                && !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(value)
+            {
+                Err(RenderError::IntOutOfFlickRange(*value))
+            } else {
+                Ok(())
+            }
+        }
+        SpannedValueKind::Float { value, .. } => {
+            if value.is_finite() {
+                Ok(())
+            } else {
+                Err(RenderError::NonFiniteFloat)
+            }
+        }
+        SpannedValueKind::Tuple(items) | SpannedValueKind::List(items) => {
+            for item in items {
+                validate_spanned_renderable(item, mode)?;
+            }
+            Ok(())
+        }
+        SpannedValueKind::Record(fields) => {
+            let mut seen = HashSet::with_capacity(fields.len());
+            for field in fields {
+                let key = field.name.get_ref();
+                if !is_valid_record_field(key) {
+                    return Err(RenderError::InvalidRecordField(key.clone()));
+                }
+                if !seen.insert(key.as_str()) {
+                    return Err(RenderError::DuplicateRecordField(key.clone()));
+                }
+                validate_spanned_renderable(&field.value, mode)?;
+            }
+            Ok(())
+        }
+        SpannedValueKind::Constructor(con) => {
+            for seg in &con.path {
+                if !is_valid_con(seg.get_ref()) {
+                    return Err(RenderError::InvalidConstructorName(seg.get_ref().clone()));
+                }
+            }
+            if !is_valid_con(con.name.get_ref()) {
+                return Err(RenderError::InvalidConstructorName(
+                    con.name.get_ref().clone(),
+                ));
+            }
+            for arg in &con.args {
+                validate_spanned_renderable(arg, mode)?;
             }
             Ok(())
         }
@@ -358,6 +467,33 @@ pub fn pretty_spanned_text(value: &SpannedValue) -> String {
 /// source record field order and explicit numeric suffixes.
 pub fn pretty_spanned_text_with_options(value: &SpannedValue, options: LayoutOptions) -> String {
     pretty_spanned_value(value).render(options)
+}
+
+/// Fallibly validates and renders a [`SpannedValue`] onto a single unbounded line.
+///
+/// # Errors
+///
+/// Returns [`RenderError`] if `value` violates `mode`.
+pub fn try_render_spanned_text(
+    value: &SpannedValue,
+    mode: RenderMode,
+) -> Result<String, RenderError> {
+    validate_spanned_renderable(value, mode)?;
+    Ok(render_spanned_text(value))
+}
+
+/// Fallibly validates and pretty-prints a [`SpannedValue`] with custom [`LayoutOptions`].
+///
+/// # Errors
+///
+/// Returns [`RenderError`] if `value` violates `mode`.
+pub fn try_pretty_spanned_text(
+    value: &SpannedValue,
+    options: LayoutOptions,
+    mode: RenderMode,
+) -> Result<String, RenderError> {
+    validate_spanned_renderable(value, mode)?;
+    Ok(pretty_spanned_text_with_options(value, options))
 }
 
 /// Converts a [`Value`] into a pretty-printable [`Doc`].

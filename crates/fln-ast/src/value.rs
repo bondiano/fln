@@ -93,7 +93,7 @@ pub enum Value {
     Float(Float),
     /// String literal (`"hello"`, `r#"raw"#`, `"""multi-line"""`)
     String(String),
-    /// Tuple `(a, b, ...)` (valid FLN tuples have at least 2 elements)
+    /// Tuple `(a,)` or `(a, b, ...)` (valid FLN tuples have at least 1 element)
     Tuple(FlnTuple),
     /// List `[a, b, c]`
     List(FlnList),
