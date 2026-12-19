@@ -1,0 +1,5 @@
+error: `#[fln(transparent)]` requires a struct with exactly 1 non-skipped field, found 0
+ --> tests/ui/transparent_zero_fields.rs:2:7
+  |
+2 | #[fln(transparent)]
+  |       ^^^^^^^^^^^

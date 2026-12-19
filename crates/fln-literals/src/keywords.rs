@@ -1,6 +1,6 @@
 //! Flick reserved keywords and identifier classification rules.
 
-use std::fmt;
+use core::fmt;
 
 /// Every reserved keyword of the Flick language.
 ///
@@ -437,6 +437,8 @@ pub fn is_valid_record_field(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString as _;
+
     use super::*;
 
     #[test]

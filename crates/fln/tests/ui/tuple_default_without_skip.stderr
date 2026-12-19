@@ -1,0 +1,7 @@
+error: `#[fln(default)]` on a tuple field is only valid together with `#[fln(skip)]`
+ --> tests/ui/tuple_default_without_skip.rs:1:10
+  |
+1 | #[derive(fln::FromFln)]
+  |          ^^^^^^^^^^^^
+  |
+  = note: this error originates in the derive macro `fln::FromFln` (in Nightly builds, run with -Z macro-backtrace for more info)

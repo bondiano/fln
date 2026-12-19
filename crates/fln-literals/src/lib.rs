@@ -1,4 +1,4 @@
-//! Zero-dependency Flick-compatible literal scanners, decoders, and lexical helpers.
+//! Zero-dependency, `#![no_std]` (`alloc`) Flick-compatible literal scanners, decoders, and lexical helpers.
 //!
 //! `fln-literals` factors out the low-level lexical rules shared between FLN
 //! (Flick Notation) and the Flick language itself:
@@ -18,6 +18,12 @@
 //! - **Keywords & identifiers** ([`keywords`]): typed [`Keyword`] enum, sorted
 //!   Flick reserved keyword table, numbered placeholder helpers (`_1`..`_255`),
 //!   and identifier / constructor / module / record-field validators.
+
+#![no_std]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod chars;
 pub mod comments;

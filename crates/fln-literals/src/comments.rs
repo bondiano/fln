@@ -1,7 +1,7 @@
 //! Flick line comments (`//`), doc comments (`///`), and nested block comments (`/* ... */`).
 
-use std::error::Error;
-use std::fmt;
+use core::error::Error;
+use core::fmt;
 
 /// Kind of Flick comment token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,6 +125,9 @@ pub fn scan_block_comment(src: &str, start: usize) -> Result<usize, CommentError
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
     use super::*;
 
     #[test]

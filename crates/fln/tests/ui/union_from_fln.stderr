@@ -1,0 +1,5 @@
+error: `FromFln` cannot be derived for unions
+ --> tests/ui/union_from_fln.rs:2:7
+  |
+2 | union BadUnion {
+  |       ^^^^^^^^

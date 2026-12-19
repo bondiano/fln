@@ -7,7 +7,9 @@
 
 mod derive;
 
-use fln_ast::{Constructor, Value, parse_text};
+use fln_ast::{
+    Constructor, Value, parse_list_body, parse_record_body, parse_text, parse_tuple_body,
+};
 use proc_macro::TokenStream;
 use proc_macro2::{Literal, Span, TokenStream as TokenStream2};
 use quote::quote;
@@ -67,8 +69,7 @@ pub fn fln(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn fln_list(input: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(input as LitStr);
-    let doc = format!("[{}]", lit.value());
-    match parse_text("<fln_list!>", &doc) {
+    match parse_list_body("<fln_list!>", &lit.value()) {
         Ok(value @ Value::List(_)) => lift_value(&value).into(),
         Ok(_) => compile_err(lit.span(), "expected FLN list").into(),
         Err(err) => compile_err(lit.span(), &err.to_string()).into(),
@@ -82,8 +83,7 @@ pub fn fln_list(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn fln_tuple(input: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(input as LitStr);
-    let doc = format!("({})", lit.value());
-    match parse_text("<fln_tuple!>", &doc) {
+    match parse_tuple_body("<fln_tuple!>", &lit.value()) {
         Ok(value @ Value::Tuple(_)) => lift_value(&value).into(),
         Ok(_) => compile_err(
             lit.span(),
@@ -101,8 +101,7 @@ pub fn fln_tuple(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn fln_record(input: TokenStream) -> TokenStream {
     let lit = parse_macro_input!(input as LitStr);
-    let doc = format!("{{{}}}", lit.value());
-    match parse_text("<fln_record!>", &doc) {
+    match parse_record_body("<fln_record!>", &lit.value()) {
         Ok(value @ Value::Record(_)) => lift_value(&value).into(),
         Ok(_) => compile_err(lit.span(), "expected FLN record").into(),
         Err(err) => compile_err(lit.span(), &err.to_string()).into(),
@@ -118,6 +117,7 @@ impl Parse for FromFlnInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         if input.peek(LitStr) {
             let source = input.parse::<LitStr>()?;
+            let _ = input.parse::<Option<Token![,]>>()?;
             return Ok(Self {
                 target_type: None,
                 source,
@@ -126,6 +126,7 @@ impl Parse for FromFlnInput {
         let target_type = input.parse::<Type>()?;
         let _comma = input.parse::<Token![,]>()?;
         let source = input.parse::<LitStr>()?;
+        let _ = input.parse::<Option<Token![,]>>()?;
         Ok(Self {
             target_type: Some(target_type),
             source,
@@ -167,11 +168,12 @@ fn lift_value(value: &Value) -> TokenStream2 {
             quote! { ::fln::Value::Int(#lit) }
         }
         Value::BigInt(big) => {
-            let decimal = big.as_str();
-            quote! {
-                ::fln::Value::BigInt(
-                    ::fln::BigInt::parse(#decimal).expect("validated compile-time BigInt literal")
-                )
+            if let Some(i) = big.to_i128() {
+                let lit = Literal::i128_suffixed(i);
+                quote! { ::fln::Value::BigInt(::fln::BigInt::from(#lit)) }
+            } else {
+                let decimal = big.as_str();
+                quote! { ::fln::Value::BigInt(::fln::BigInt::__from_macro_decimal(#decimal)) }
             }
         }
         Value::Float(f) => {
@@ -190,6 +192,7 @@ fn lift_value(value: &Value) -> TokenStream2 {
             };
             quote! { ::fln::Value::floating(#expr) }
         }
+        Value::Char(ch) => quote! { ::fln::Value::Char(#ch) },
         Value::String(s) => quote! { ::fln::Value::string(#s) },
         Value::Tuple(items) => {
             if items.is_empty() {

@@ -55,14 +55,14 @@ use std::fmt;
 
 use fln_ast::{
     LayoutOptions, ParseLimits, RenderMode, Span, SpannedValue, Value, parse_spanned,
-    parse_spanned_with_limits, parse_text, parse_text_with_limits, try_pretty_text,
-    try_render_text,
+    parse_spanned_with_limits, parse_text, parse_text_with_limits, render_diagnostic,
+    try_pretty_text, try_render_text,
 };
 use serde::Serialize;
-use serde::de::{DeserializeOwned, Error as DeError};
+use serde::de::{Deserialize, DeserializeOwned, Error as DeError};
 use serde::ser::Error as SerError;
 
-use crate::error::{DecodeError, Error, PathSegment};
+use crate::error::{DecodeError, Error, Errors, PathSegment, format_path_into};
 
 pub use de::ValueDeserializer;
 pub use de_spanned::SpannedValueDeserializer;
@@ -120,28 +120,42 @@ impl SerdeError {
         self
     }
 
-    /// Prepends a [`PathSegment::Field`] to the error's path.
-    pub fn in_field(mut self, field: impl Into<String>) -> Self {
-        self.path.insert(0, PathSegment::Field(field.into()));
+    /// Prepends an arbitrary [`PathSegment`] to the error's path.
+    pub fn push_path(mut self, segment: PathSegment) -> Self {
+        self.path.insert(0, segment);
         self
+    }
+
+    /// Prepends a [`PathSegment::Field`] to the error's path.
+    pub fn in_field(self, field: impl Into<String>) -> Self {
+        self.push_path(PathSegment::Field(field.into()))
     }
 
     /// Prepends a [`PathSegment::Index`] to the error's path.
-    pub fn in_index(mut self, index: usize) -> Self {
-        self.path.insert(0, PathSegment::Index(index));
-        self
+    pub fn in_index(self, index: usize) -> Self {
+        self.push_path(PathSegment::Index(index))
     }
 
     /// Prepends a [`PathSegment::Arg`] to the error's path.
-    pub fn in_arg(mut self, index: usize) -> Self {
-        self.path.insert(0, PathSegment::Arg(index));
-        self
+    pub fn in_arg(self, index: usize) -> Self {
+        self.push_path(PathSegment::Arg(index))
     }
 
     /// Prepends a [`PathSegment::Constructor`] to the error's path.
-    pub fn in_constructor(mut self, name: impl Into<String>) -> Self {
-        self.path.insert(0, PathSegment::Constructor(name.into()));
-        self
+    pub fn in_constructor(self, name: impl Into<String>) -> Self {
+        self.push_path(PathSegment::Constructor(name.into()))
+    }
+
+    /// Formats this serde error with a highlighted source line snippet when a [`Span`] is present.
+    pub fn render(&self, source_name: &str, source: &str) -> String {
+        let mut header = String::new();
+        if !self.path.is_empty() {
+            header.push_str("at ");
+            format_path_into(&self.path, &mut header);
+            header.push_str(": ");
+        }
+        header.push_str(&self.message);
+        render_diagnostic(source_name, source, self.span, &header, &[])
     }
 }
 
@@ -198,19 +212,29 @@ impl From<SerdeError> for Error {
     }
 }
 
+impl From<SerdeError> for Errors {
+    fn from(err: SerdeError) -> Self {
+        Self::from(DecodeError::from(err))
+    }
+}
+
 /// Serializes any `T: Serialize` into an FLN [`Value`].
 pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, SerdeError> {
     value.serialize(Serializer)
 }
 
-/// Deserializes any `T: DeserializeOwned` from an FLN [`Value`].
-pub fn from_value<T: DeserializeOwned>(value: &Value) -> Result<T, SerdeError> {
+/// Deserializes any `T: Deserialize<'de>` from an FLN [`Value`], allowing
+/// zero-copy borrowing (such as `&'de str`) directly from `value`.
+pub fn from_value<'de, T: Deserialize<'de>>(value: &'de Value) -> Result<T, SerdeError> {
     T::deserialize(ValueDeserializer::new(value))
 }
 
-/// Deserializes any `T: DeserializeOwned` from a [`SpannedValue`], populating
-/// [`Spanned<U>`](crate::Spanned) fields/keys and attaching source [`Span`]s to errors.
-pub fn from_spanned_value<T: DeserializeOwned>(value: &SpannedValue) -> Result<T, SerdeError> {
+/// Deserializes any `T: Deserialize<'de>` from a [`SpannedValue`], populating
+/// [`Spanned<U>`](crate::Spanned) fields/keys, allowing zero-copy borrowing,
+/// and attaching source [`Span`]s to errors.
+pub fn from_spanned_value<'de, T: Deserialize<'de>>(
+    value: &'de SpannedValue,
+) -> Result<T, SerdeError> {
     T::deserialize(SpannedValueDeserializer::new(value))
 }
 

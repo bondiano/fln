@@ -1,0 +1,5 @@
+error: <fln_tuple!>:1:1: tuples require a trailing comma for 1 element (`x,`) or at least 2 comma-separated elements; expected ,
+ --> tests/ui/qq_empty_tuple.rs:2:33
+  |
+2 |     let _ = fln::qq::fln_tuple!("");
+  |                                 ^^

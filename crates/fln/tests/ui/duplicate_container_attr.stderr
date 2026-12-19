@@ -1,0 +1,5 @@
+error: duplicate `constructor` attribute
+ --> tests/ui/duplicate_container_attr.rs:2:26
+  |
+2 | #[fln(constructor = "A", constructor = "B")]
+  |                          ^^^^^^^^^^^

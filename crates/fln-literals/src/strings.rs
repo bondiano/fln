@@ -1,8 +1,11 @@
 //! Flick-compatible string scanning, validation, dedenting, unescaping,
 //! offset-mapped decoding, and escaping.
 
-use std::error::Error;
-use std::fmt;
+use alloc::borrow::ToOwned as _;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::error::Error;
+use core::fmt;
 
 /// Lexical form of a Flick string literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -943,12 +946,7 @@ fn push_unescaped_mapped(body: &str, base: usize, out: &mut String, units: &mut 
             b'u' => {
                 i += 1;
                 let rest = &body[i..];
-                let scalar = rest
-                    .strip_prefix('{')
-                    .and_then(|r| r.split_once('}'))
-                    .and_then(|(hex, _)| u32::from_str_radix(hex, 16).ok().map(|v| (hex, v)))
-                    .and_then(|(hex, v)| char::from_u32(v).map(|c| (hex.len(), c)));
-                if let Some((hex_len, c)) = scalar {
+                if let Some((hex_len, c)) = parse_unicode_escape_body(rest) {
                     i += hex_len + 2;
                     out.push(c);
                 } else {
@@ -975,6 +973,21 @@ fn push_unescaped_mapped(body: &str, base: usize, out: &mut String, units: &mut 
             raw_end: base + i,
         });
     }
+}
+
+/// Parses `{H..H}` after `\u` enforcing 1..=6 ASCII hex digits (no `+` sign).
+#[inline]
+fn parse_unicode_escape_body(rest: &str) -> Option<(usize, char)> {
+    let inner = rest.strip_prefix('{')?;
+    let (hex, _) = inner.split_once('}')?;
+    if !(1..=6).contains(&hex.len()) {
+        return None;
+    }
+    let mut value = 0_u32;
+    for &b in hex.as_bytes() {
+        value = (value << 4) | hex_nibble(b)?;
+    }
+    char::from_u32(value).map(|ch| (hex.len(), ch))
 }
 
 /// Decodes Flick escape sequences inside an already-unquoted string body.
@@ -1014,16 +1027,7 @@ pub fn unescape_str(body: &str) -> String {
             b'u' => {
                 i += 1;
                 let rest = &body[i..];
-                let parsed = rest
-                    .strip_prefix('{')
-                    .and_then(|r| r.split_once('}'))
-                    .and_then(|(hex, _)| {
-                        u32::from_str_radix(hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .map(|ch| (hex.len(), ch))
-                    });
-                match parsed {
+                match parse_unicode_escape_body(rest) {
                     Some((hex_len, ch)) => {
                         out.push(ch);
                         i += hex_len + 2;
@@ -1202,6 +1206,9 @@ pub fn escape_string(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::vec;
+
     use super::*;
 
     #[test]
@@ -1448,5 +1455,11 @@ mod tests {
             decode_string_mapped(dangling_slash_ml).text,
             decode_string(dangling_slash_ml),
         );
+
+        // Invalid unicode escapes (`+` sign, >6 hex digits) must not decode as scalars.
+        for bad in [r#""\u{+41}""#, r#""\u{0000041}""#] {
+            assert_eq!(decode_string(bad), decode_string_mapped(bad).text, "{bad}");
+            assert_ne!(decode_string(bad), "A", "{bad}");
+        }
     }
 }

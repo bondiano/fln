@@ -1,0 +1,5 @@
+error: <fln!>:1:6: unexpected end of input, expected `]`; expected ]
+ --> tests/ui/qq_invalid_syntax.rs:2:27
+  |
+2 |     let _ = fln::qq::fln!("[1, 2");
+  |                           ^^^^^^^

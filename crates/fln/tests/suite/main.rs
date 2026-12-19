@@ -1,5 +1,7 @@
 mod ast;
 mod codec;
+#[cfg(feature = "macros")]
+mod derive;
 mod functor;
 #[cfg(feature = "macros")]
 mod qq;

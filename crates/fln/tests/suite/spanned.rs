@@ -1,9 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 
 use fln::{
-    DecodeError, Errors, PathSegment, Spanned, SpannedRecordDecoder, decode_spanned,
-    decode_spanned_all, decode_text, encode_text, parse_spanned, parse_text, with_record_exact,
-    with_spanned_record_exact,
+    DecodeError, Error, Errors, Float, PathSegment, Span, Spanned, SpannedRecordDecoder,
+    SpannedValue, decode_spanned, decode_spanned_all, decode_text, encode_text, parse_spanned,
+    parse_text, with_record_exact, with_spanned_record_exact,
 };
 
 #[test]
@@ -527,4 +529,81 @@ fn derive_with_alias_and_multi_error_decode_errors() {
     assert_eq!(p_errs.len(), 2);
     assert_eq!(p_errs.errors()[0].path(), &[PathSegment::Arg(0)]);
     assert_eq!(p_errs.errors()[1].path(), &[PathSegment::Arg(1)]);
+}
+
+#[test]
+fn spanned_inner_error_preservation_render_snippets_and_std_types() {
+    // Inner errors preserve exact source span instead of getting clobbered by alt fallback.
+    let res_src = r#"Ok "bad""#;
+    let res_err = decode_spanned::<Result<u32, String>>("r.fln", res_src).expect_err("bad Ok");
+    let Error::Decode(ref dec) = res_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(&res_src[dec.span().expect("span").range()], r#""bad""#);
+    assert!(dec.message().contains("Unexpected string"));
+    let snippet = res_err.render("r.fln", res_src);
+    assert!(snippet.contains("r.fln:1:4"), "got:\n{snippet}");
+    assert!(snippet.contains("^^^^^"), "got:\n{snippet}");
+
+    let set_src = r#"Set ["oops"]"#;
+    let set_err = decode_spanned::<BTreeSet<u32>>("s.fln", set_src).expect_err("bad Set");
+    let Error::Decode(dec) = set_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(&set_src[dec.span().expect("span").range()], r#""oops""#);
+
+    let map_src = r#"Map [(1, "oops")]"#;
+    let map_err = decode_spanned::<BTreeMap<u32, u32>>("m.fln", map_src).expect_err("bad Map");
+    let Error::Decode(dec) = map_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(&map_src[dec.span().expect("span").range()], r#""oops""#);
+
+    // f32 overflow points directly at the overflowing token.
+    let ovf_src = "1e308";
+    let ovf_err = decode_spanned::<f32>("f.fln", ovf_src).expect_err("overflow");
+    let Error::Decode(dec) = ovf_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(&ovf_src[dec.span().expect("span").range()], "1e308");
+
+    // Char accepts both `'x'` and legacy `"x"`.
+    assert_eq!(decode_spanned::<char>("c", "'x'"), Ok('x'));
+    assert_eq!(decode_spanned::<char>("c_old", r#""x""#), Ok('x'));
+
+    // Std and AST spanned decode parity.
+    assert_eq!(decode_spanned::<Box<u16>>("b", "42"), Ok(Box::new(42)));
+    assert_eq!(decode_spanned::<[u8; 3]>("a", "[1, 2, 3]"), Ok([1, 2, 3]));
+    assert!(decode_spanned::<[u8; 2]>("a_bad", "[1, 2, 3]").is_err());
+    assert_eq!(
+        decode_spanned::<NonZeroU16>("nz", "80"),
+        Ok(NonZeroU16::new(80).expect("nz"))
+    );
+    assert!(decode_spanned::<NonZeroU16>("nz0", "0").is_err());
+    assert_eq!(
+        decode_spanned::<IpAddr>("ip", r#""127.0.0.1""#),
+        Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    );
+    assert_eq!(
+        decode_spanned::<SocketAddr>("sa", r#""127.0.0.1:8080""#),
+        Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080))
+    );
+    assert_eq!(decode_spanned::<Float>("fl", "3.5"), Ok(Float::new(3.5)));
+    assert_eq!(decode_spanned::<Span>("sp", "(1, 4)"), Ok(Span::new(1, 4)));
+    let sv = decode_spanned::<SpannedValue>("sv", "0x10").expect("spanned value");
+    assert_eq!(sv.as_int(), Some(16));
+    assert_eq!(sv.span, Span::new(0, 4));
+
+    // `Errors::render` joins rendered diagnostics for multi-error decode.
+    let multi_src = "[\n  1,\n  999,\n  888\n]";
+    let multi_err = decode_spanned_all::<Vec<u8>>("nums.fln", multi_src).expect_err("2 errs");
+    let rendered_all = multi_err.render("nums.fln", multi_src);
+    assert!(
+        rendered_all.contains("nums.fln:3:3"),
+        "got:\n{rendered_all}"
+    );
+    assert!(
+        rendered_all.contains("nums.fln:4:3"),
+        "got:\n{rendered_all}"
+    );
 }

@@ -1,11 +1,18 @@
 //! Optional `serde` implementations for core FLN AST types.
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::marker::PhantomData;
+use alloc::borrow::ToOwned as _;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+use core::marker::PhantomData;
+use core::mem;
 
 use fln_literals::is_valid_record_field;
-use serde::de::{Deserialize, Deserializer, Error as DeError, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    Deserialize, Deserializer, Error as DeError, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde::ser::{
     Error as SerError, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple,
     Serializer,
@@ -63,6 +70,9 @@ impl<'de> Deserialize<'de> for Span {
                 let end = seq
                     .next_element()?
                     .ok_or_else(|| DeError::invalid_length(1, &self))?;
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(DeError::invalid_length(3, &self));
+                }
                 Ok(Span::new(start, end))
             }
 
@@ -216,6 +226,7 @@ impl Serialize for Value {
             Self::Int(n) => serialize_i128(*n, serializer),
             Self::BigInt(big) => big.serialize(serializer),
             Self::Float(f) => f.serialize(serializer),
+            Self::Char(c) => serializer.serialize_char(*c),
             Self::String(s) => serializer.serialize_str(s),
             Self::Tuple(items) => {
                 if items.is_empty() {
@@ -352,6 +363,10 @@ impl<'de> Deserialize<'de> for Value {
                 Float::try_new(v).map(Value::Float).map_err(DeError::custom)
             }
 
+            fn visit_char<E: DeError>(self, v: char) -> Result<Self::Value, E> {
+                Ok(Value::Char(v))
+            }
+
             fn visit_str<E: DeError>(self, v: &str) -> Result<Self::Value, E> {
                 Ok(Value::String(v.to_owned()))
             }
@@ -383,7 +398,7 @@ impl<'de> Deserialize<'de> for Value {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
                 while let Some(elem) = seq.next_element()? {
                     items.push(elem);
                 }
@@ -392,7 +407,7 @@ impl<'de> Deserialize<'de> for Value {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut entries: Vec<(Value, Value)> =
-                    Vec::with_capacity(map.size_hint().unwrap_or(0));
+                    Vec::with_capacity(map.size_hint().unwrap_or(0).min(1024));
                 while let Some((k, v)) = map.next_entry()? {
                     entries.push((k, v));
                 }
@@ -405,24 +420,24 @@ impl<'de> Deserialize<'de> for Value {
 }
 
 fn entries_to_record_or_map(entries: Vec<(Value, Value)>) -> Value {
-    let mut record = BTreeMap::new();
     let mut all_valid_record_keys = true;
-    for (k, _) in &entries {
-        match k {
-            Value::String(s) if is_valid_record_field(s) && !record.contains_key(s) => {
-                record.insert(s.clone(), Value::Unit);
-            }
-            _ => {
-                all_valid_record_keys = false;
-                break;
+    {
+        let mut seen = BTreeSet::new();
+        for (k, _) in &entries {
+            match k {
+                Value::String(s) if is_valid_record_field(s) && seen.insert(s.as_str()) => {}
+                _ => {
+                    all_valid_record_keys = false;
+                    break;
+                }
             }
         }
     }
     if all_valid_record_keys {
-        record.clear();
-        for (k, v) in entries {
-            if let Value::String(s) = k {
-                record.insert(s, v);
+        let mut record = BTreeMap::new();
+        for (mut k, v) in entries {
+            if let Value::String(ref mut s) = k {
+                record.insert(mem::take(s), v);
             }
         }
         Value::Record(record)

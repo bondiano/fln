@@ -1,0 +1,5 @@
+error: `lowercase` is not a valid uppercase Flick constructor name
+ --> tests/ui/invalid_constructor_name.rs:2:21
+  |
+2 | #[fln(constructor = "lowercase")]
+  |                     ^^^^^^^^^^^

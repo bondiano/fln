@@ -4,21 +4,34 @@
 //! and [`DecodeError`] diagnostics, supporting config and manifest schemas such
 //! as `flick.toml` / `flick.lock` with `deny_unknown_fields`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::convert::Infallible;
 use std::hash::{BuildHasher, Hash};
+use std::marker::PhantomData;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::num::{
+    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
+    NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
+};
+use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(feature = "chrono")]
 use chrono::{DateTime, Utc};
 use fln_ast::{
-    BigInt, ParseLimits, Span, Spanned, SpannedConstructor, SpannedField, SpannedValue,
+    BigInt, Float, ParseLimits, Span, Spanned, SpannedConstructor, SpannedField, SpannedValue,
     SpannedValueKind, Value, parse_spanned, parse_spanned_with_limits,
 };
 #[cfg(feature = "uuid")]
 use uuid::Uuid;
 
-use crate::codec::{FromF64, FromFln};
-use crate::error::{DecodeError, DecodeErrors, DecodeResult, Error, Errors, alt};
+use crate::codec::FromFln;
+#[cfg(feature = "chrono")]
+use crate::codec::parse_utc_inst;
+#[cfg(feature = "uuid")]
+use crate::codec::parse_uuid;
+use crate::error::{DecodeError, DecodeErrors, DecodeResult, Error, Errors};
 
 /// Parses an FLN document into a [`SpannedValue`] and decodes it via [`FromSpannedFln`].
 ///
@@ -115,9 +128,41 @@ pub trait FromSpannedFln: Sized {
     }
 }
 
+/// A type that can be decoded directly from an in-progress [`SpannedRecordDecoder`]
+/// when annotated with `#[fln(flatten)]` under `#[derive(FromSpannedFln)]`.
+pub trait FlattenFromSpannedFln: Sized {
+    /// Whether this flattened type expects unknown fields in the enclosing
+    /// record to be rejected after all direct and flattened fields are decoded.
+    const DENY_UNKNOWN_FIELDS: bool = false;
+
+    /// Returns `true` if any unread field belonging to `Self` is present in `dec`.
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool;
+
+    /// Decodes `Self` by consuming its fields from `dec`.
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self>;
+
+    /// Decodes `Self` from `dec`, collecting all field decoding errors with spans.
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        Self::parse_flattened_spanned(dec).map_err(DecodeErrors::from)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Spanned AST combinators
 // ---------------------------------------------------------------------------
+
+/// Matches [`SpannedValueKind::Char`] and passes the `char` to `f`.
+pub fn with_spanned_char<T>(
+    value: &SpannedValue,
+    f: impl FnOnce(char) -> DecodeResult<T>,
+) -> DecodeResult<T> {
+    match value.kind {
+        SpannedValueKind::Char { value: c, .. } => f(c),
+        _ => Err(DecodeError::unexpected_spanned(value, "char")),
+    }
+}
 
 /// Matches a [`SpannedValueKind::Record`] and passes its ordered fields to `f`.
 pub fn with_spanned_record<'a, T>(
@@ -266,22 +311,64 @@ impl<'a> SpannedRecordDecoder<'a> {
         aliases: &[&str],
     ) -> DecodeResult<Option<&'a SpannedField>> {
         let mut matched: Option<&'a SpannedField> = None;
+        let mut dup_err: Option<DecodeError> = None;
         for field in self.fields {
             let key = field.name.get_ref().as_str();
             if key == name || aliases.contains(&key) {
                 self.seen.insert(key);
                 if let Some(prev) = matched {
-                    return Err(DecodeError::new(format!(
-                        "duplicate field `{name}` (specified via `{}` and `{key}`)",
-                        prev.name.get_ref()
-                    ))
-                    .with_span(field.name.span())
-                    .in_field(key));
+                    dup_err.get_or_insert_with(|| {
+                        DecodeError::new(format!(
+                            "duplicate field `{name}` (specified via `{}` and `{key}`)",
+                            prev.name.get_ref()
+                        ))
+                        .with_span(field.name.span())
+                        .in_field(key)
+                    });
+                } else {
+                    matched = Some(field);
                 }
-                matched = Some(field);
             }
         }
+        if let Some(err) = dup_err {
+            return Err(err);
+        }
         Ok(matched)
+    }
+
+    /// Returns `true` if `name` exists in the record and has not yet been consumed.
+    pub fn has_unread(&self, name: &str) -> bool {
+        !self.seen.contains(name) && self.fields.iter().any(|f| f.name.get_ref() == name)
+    }
+
+    /// Returns `true` if any key in `names` exists in the record and has not yet been consumed.
+    pub fn has_unread_any(&self, names: &[&str]) -> bool {
+        self.fields.iter().any(|f| {
+            let key = f.name.get_ref().as_str();
+            !self.seen.contains(key) && names.contains(&key)
+        })
+    }
+
+    /// Returns the unread field names remaining in source order.
+    pub fn remaining_fields(&self) -> Vec<&'a str> {
+        self.fields
+            .iter()
+            .map(|f| f.name.get_ref().as_str())
+            .filter(|k| !self.seen.contains(k))
+            .collect()
+    }
+
+    /// Marks every currently unread [`SpannedField`] as read and returns them in source order.
+    pub fn take_remaining_fields(&mut self) -> Vec<&'a SpannedField> {
+        let remaining: Vec<&'a SpannedField> = self
+            .fields
+            .iter()
+            .filter(|f| !self.seen.contains(f.name.get_ref().as_str()))
+            .collect();
+        for field in &remaining {
+            self.seen.insert(field.name.get_ref().as_str());
+        }
+        remaining
     }
 
     /// Decodes a required field `name` via [`FromSpannedFln`].
@@ -315,6 +402,96 @@ impl<'a> SpannedRecordDecoder<'a> {
     /// Decodes a required field `name` wrapped in [`Spanned<T>`].
     pub fn field_spanned<T: FromSpannedFln>(&mut self, name: &str) -> DecodeResult<Spanned<T>> {
         self.field::<Spanned<T>>(name)
+    }
+
+    /// Decodes a required field `name` wrapped in [`Spanned<T>`] via `parse_spanned_fln_all`.
+    pub fn field_spanned_all<T: FromSpannedFln>(
+        &mut self,
+        name: &str,
+    ) -> Result<Spanned<T>, DecodeErrors> {
+        self.field_all::<Spanned<T>>(name)
+    }
+
+    /// Decodes an optional field `name` wrapped in [`Spanned<T>`].
+    pub fn field_spanned_opt<T: FromSpannedFln>(
+        &mut self,
+        name: &str,
+    ) -> DecodeResult<Option<Spanned<T>>> {
+        self.field_opt::<Spanned<T>>(name)
+    }
+
+    /// Decodes an optional field `name` via `parse_spanned_fln_all`, returning `Ok(None)` if absent.
+    pub fn field_opt_all<T: FromSpannedFln>(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<T>, DecodeErrors> {
+        self.field_opt_aliases_all(name, &[])
+    }
+
+    /// Decodes an optional field `name` using a custom closure.
+    pub fn field_opt_with<T>(
+        &mut self,
+        name: &str,
+        decoder: impl FnOnce(&'a SpannedValue) -> DecodeResult<T>,
+    ) -> DecodeResult<Option<T>> {
+        self.field_opt_aliases_with(name, &[], decoder)
+    }
+
+    /// Decodes an optional field `name` using a custom multi-error closure.
+    pub fn field_opt_with_all<T>(
+        &mut self,
+        name: &str,
+        decoder: impl FnOnce(&'a SpannedValue) -> Result<T, DecodeErrors>,
+    ) -> Result<Option<T>, DecodeErrors> {
+        self.field_opt_aliases_with_all(name, &[], decoder)
+    }
+
+    /// Decodes field `name` via `parse_spanned_fln_all`, falling back to `T::default()`.
+    pub fn field_or_default_all<T: FromSpannedFln + Default>(
+        &mut self,
+        name: &str,
+    ) -> Result<T, DecodeErrors> {
+        self.field_or_default_aliases_all(name, &[])
+    }
+
+    /// Decodes field `name` (or any of `aliases`) via `parse_spanned_fln_all`, falling back to `T::default()`.
+    pub fn field_or_default_aliases_all<T: FromSpannedFln + Default>(
+        &mut self,
+        name: &str,
+        aliases: &[&str],
+    ) -> Result<T, DecodeErrors> {
+        self.field_or_else_aliases_all(name, aliases, T::default)
+    }
+
+    /// Decodes field `name` via `parse_spanned_fln_all`, falling back to `default()`.
+    pub fn field_or_else_all<T: FromSpannedFln>(
+        &mut self,
+        name: &str,
+        default: impl FnOnce() -> T,
+    ) -> Result<T, DecodeErrors> {
+        self.field_or_else_aliases_all(name, &[], default)
+    }
+
+    /// Decodes field `name` (or any of `aliases`) via `parse_spanned_fln_all`, falling back to `default()`.
+    pub fn field_or_else_aliases_all<T: FromSpannedFln>(
+        &mut self,
+        name: &str,
+        aliases: &[&str],
+        default: impl FnOnce() -> T,
+    ) -> Result<T, DecodeErrors> {
+        match self.field_opt_aliases_all(name, aliases)? {
+            Some(val) => Ok(val),
+            None => Ok(default()),
+        }
+    }
+
+    /// Decodes a required field `name` using a custom multi-error closure.
+    pub fn field_with_all<T>(
+        &mut self,
+        name: &str,
+        decoder: impl FnOnce(&'a SpannedValue) -> Result<T, DecodeErrors>,
+    ) -> Result<T, DecodeErrors> {
+        self.field_aliases_with_all(name, &[], decoder)
     }
 
     /// Decodes an optional field `name`, returning `Ok(None)` if absent.
@@ -587,20 +764,196 @@ impl FromSpannedFln for Box<str> {
     }
 }
 
+impl FromSpannedFln for Arc<str> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        match &value.kind {
+            SpannedValueKind::String { value: s, .. } => Ok(s.as_str().into()),
+            _ => Err(DecodeError::unexpected_spanned(value, "string")),
+        }
+    }
+}
+
+impl FromSpannedFln for Rc<str> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        match &value.kind {
+            SpannedValueKind::String { value: s, .. } => Ok(s.as_str().into()),
+            _ => Err(DecodeError::unexpected_spanned(value, "string")),
+        }
+    }
+}
+
+impl<T: FromSpannedFln> FromSpannedFln for Box<T> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        T::parse_spanned_fln(value).map(Self::new)
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        T::parse_spanned_fln_all(value).map(Self::new)
+    }
+}
+
+impl<T: FromSpannedFln> FromSpannedFln for Arc<T> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        T::parse_spanned_fln(value).map(Self::new)
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        T::parse_spanned_fln_all(value).map(Self::new)
+    }
+}
+
+impl<T: FromSpannedFln> FromSpannedFln for Rc<T> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        T::parse_spanned_fln(value).map(Self::new)
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        T::parse_spanned_fln_all(value).map(Self::new)
+    }
+}
+
+impl<T: FromSpannedFln> FromSpannedFln for Box<[T]> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        Vec::<T>::parse_spanned_fln(value).map(Vec::into_boxed_slice)
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        Vec::<T>::parse_spanned_fln_all(value).map(Vec::into_boxed_slice)
+    }
+}
+
+impl<T: FromSpannedFln> FromSpannedFln for Arc<[T]> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        Vec::<T>::parse_spanned_fln(value).map(Self::from)
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        Vec::<T>::parse_spanned_fln_all(value).map(Self::from)
+    }
+}
+
+impl<T: FromSpannedFln> FromSpannedFln for Rc<[T]> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        Vec::<T>::parse_spanned_fln(value).map(Self::from)
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        Vec::<T>::parse_spanned_fln_all(value).map(Self::from)
+    }
+}
+
+impl<T: ToOwned + ?Sized> FromSpannedFln for Cow<'_, T>
+where
+    T::Owned: FromSpannedFln,
+{
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        T::Owned::parse_spanned_fln(value).map(Cow::Owned)
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        T::Owned::parse_spanned_fln_all(value).map(Cow::Owned)
+    }
+}
+
+impl<T: ?Sized> FromSpannedFln for PhantomData<T> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        match value.kind {
+            SpannedValueKind::Unit => Ok(Self),
+            _ => Err(DecodeError::unexpected_spanned(value, "unit")),
+        }
+    }
+}
+
+impl FromSpannedFln for Float {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        match value.kind {
+            SpannedValueKind::Float { value: f, .. } => Self::try_new(f.into_inner())
+                .map_err(|e| DecodeError::new(e.to_string()).with_span(value.span)),
+            _ => Err(DecodeError::unexpected_spanned(value, "float")),
+        }
+    }
+}
+
+impl FromSpannedFln for Span {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        match &value.kind {
+            SpannedValueKind::Record(fields) => {
+                let mut dec = SpannedRecordDecoder::new(fields, value.span);
+                let start: usize = dec.field("start")?;
+                let end: usize = dec.field("end")?;
+                dec.finish()?;
+                Ok(Self::new(start, end))
+            }
+            SpannedValueKind::Tuple(items) => {
+                match items.as_slice() {
+                    [start, end] => Ok(Self::new(
+                        usize::parse_spanned_fln(start).map_err(|e| e.in_index(0))?,
+                        usize::parse_spanned_fln(end).map_err(|e| e.in_index(1))?,
+                    )),
+                    _ => Err(DecodeError::new("Span tuple expects exactly 2 elements")
+                        .with_span(value.span)),
+                }
+            }
+            _ => Err(DecodeError::unexpected_spanned_any(
+                value,
+                ["record", "tuple"],
+            )),
+        }
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        match &value.kind {
+            SpannedValueKind::Record(fields) => {
+                let mut dec = SpannedRecordDecoder::new(fields, value.span);
+                let mut errs = Vec::new();
+                let start = match dec.field_all::<usize>("start") {
+                    Ok(v) => Some(v),
+                    Err(es) => {
+                        errs.extend(es);
+                        None
+                    }
+                };
+                let end = match dec.field_all::<usize>("end") {
+                    Ok(v) => Some(v),
+                    Err(es) => {
+                        errs.extend(es);
+                        None
+                    }
+                };
+                errs.extend(dec.unknown_field_errors());
+                match (start, end, errs.is_empty()) {
+                    (Some(s), Some(e), true) => Ok(Self::new(s, e)),
+                    _ => Err(DecodeErrors::new(errs)),
+                }
+            }
+            SpannedValueKind::Tuple(_) => <(usize, usize)>::parse_spanned_fln_all(value)
+                .map(|(start, end)| Self::new(start, end)),
+            _ => Err(DecodeErrors::from(DecodeError::unexpected_spanned_any(
+                value,
+                ["record", "tuple"],
+            ))),
+        }
+    }
+}
+
 impl FromSpannedFln for char {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
         match &value.kind {
+            SpannedValueKind::Char { value: ch, .. } => Ok(*ch),
             SpannedValueKind::String { value: s, .. } => {
                 let mut chars = s.chars();
                 match (chars.next(), chars.next()) {
                     (Some(ch), None) => Ok(ch),
-                    _ => Err(DecodeError::new(format!(
-                        "expected single-character string, got {s:?}"
-                    ))
-                    .with_span(value.span)),
+                    _ => Err(
+                        DecodeError::new(format!("expected single character, got {s:?}"))
+                            .with_span(value.span),
+                    ),
                 }
             }
-            _ => Err(DecodeError::unexpected_spanned(value, "string")),
+            _ => Err(DecodeError::unexpected_spanned_any(
+                value,
+                ["char", "string"],
+            )),
         }
     }
 }
@@ -647,7 +1000,10 @@ impl FromSpannedFln for u128 {
                         .with_span(value.span)
                 })
             }
-            _ => Err(DecodeError::unexpected_spanned(value, "int or bigint")),
+            _ => Err(DecodeError::unexpected_spanned_any(
+                value,
+                ["int", "bigint"],
+            )),
         }
     }
 }
@@ -673,7 +1029,22 @@ impl FromSpannedFln for f64 {
 impl FromSpannedFln for f32 {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
         match value.kind {
-            SpannedValueKind::Float { value: f, .. } => Ok(Self::from_f64(f.into_inner())),
+            SpannedValueKind::Float { value: f, .. } => {
+                let d = f.into_inner();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "explicit overflow check guarantees finite f32"
+                )]
+                let narrowed = d as Self;
+                if narrowed.is_finite() {
+                    Ok(narrowed)
+                } else {
+                    Err(
+                        DecodeError::new(format!("float {d} out of range for `f32`"))
+                            .with_span(value.span),
+                    )
+                }
+            }
             _ => Err(DecodeError::unexpected_spanned(value, "float")),
         }
     }
@@ -681,16 +1052,20 @@ impl FromSpannedFln for f32 {
 
 impl<T: FromSpannedFln> FromSpannedFln for Option<T> {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
-        alt(
-            with_spanned_constructor("None", value, |args| {
-                if args.is_empty() {
+        match &value.kind {
+            SpannedValueKind::Constructor(con)
+                if con.path.is_empty() && con.name.get_ref() == "None" =>
+            {
+                if con.args.is_empty() {
                     Ok(None)
                 } else {
                     Err(DecodeError::new("`None` takes no arguments").with_span(value.span))
                 }
-            }),
-            || {
-                with_spanned_constructor("Some", value, |args| match args {
+            }
+            SpannedValueKind::Constructor(con)
+                if con.path.is_empty() && con.name.get_ref() == "Some" =>
+            {
+                match con.args.as_slice() {
                     [inner] => T::parse_spanned_fln(inner)
                         .map(Some)
                         .map_err(|e| e.in_arg(0)),
@@ -698,9 +1073,19 @@ impl<T: FromSpannedFln> FromSpannedFln for Option<T> {
                         Err(DecodeError::new("`Some` expects exactly 1 argument")
                             .with_span(value.span))
                     }
-                })
-            },
-        )
+                }
+            }
+            SpannedValueKind::Constructor(con) => Err(DecodeError::new(format!(
+                "unexpected constructor `{}`",
+                con.full_name()
+            ))
+            .with_expected(["constructor `None`", "constructor `Some`"])
+            .with_span(value.span)),
+            _ => Err(DecodeError::unexpected_spanned_any(
+                value,
+                ["constructor `None`", "constructor `Some`"],
+            )),
+        }
     }
 
     fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
@@ -723,13 +1108,22 @@ impl<T: FromSpannedFln> FromSpannedFln for Option<T> {
 
 impl<T: FromSpannedFln, E: FromSpannedFln> FromSpannedFln for Result<T, E> {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
-        alt(
-            with_spanned_constructor("Ok", value, |args| match args {
-                [inner] => T::parse_spanned_fln(inner).map(Ok).map_err(|e| e.in_arg(0)),
-                _ => Err(DecodeError::new("`Ok` expects exactly 1 argument").with_span(value.span)),
-            }),
-            || {
-                with_spanned_constructor("Err", value, |args| match args {
+        match &value.kind {
+            SpannedValueKind::Constructor(con)
+                if con.path.is_empty() && con.name.get_ref() == "Ok" =>
+            {
+                match con.args.as_slice() {
+                    [inner] => T::parse_spanned_fln(inner).map(Ok).map_err(|e| e.in_arg(0)),
+                    _ => {
+                        Err(DecodeError::new("`Ok` expects exactly 1 argument")
+                            .with_span(value.span))
+                    }
+                }
+            }
+            SpannedValueKind::Constructor(con)
+                if con.path.is_empty() && con.name.get_ref() == "Err" =>
+            {
+                match con.args.as_slice() {
                     [inner] => E::parse_spanned_fln(inner)
                         .map(Err)
                         .map_err(|e| e.in_arg(0)),
@@ -737,9 +1131,19 @@ impl<T: FromSpannedFln, E: FromSpannedFln> FromSpannedFln for Result<T, E> {
                         Err(DecodeError::new("`Err` expects exactly 1 argument")
                             .with_span(value.span))
                     }
-                })
-            },
-        )
+                }
+            }
+            SpannedValueKind::Constructor(con) => Err(DecodeError::new(format!(
+                "unexpected constructor `{}`",
+                con.full_name()
+            ))
+            .with_expected(["constructor `Ok`", "constructor `Err`"])
+            .with_span(value.span)),
+            _ => Err(DecodeError::unexpected_spanned_any(
+                value,
+                ["constructor `Ok`", "constructor `Err`"],
+            )),
+        }
     }
 
     fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
@@ -789,6 +1193,39 @@ fn decode_spanned_list_items_all<T: FromSpannedFln, C: FromIterator<T>>(
     }
 }
 
+fn decode_spanned_list_items<T: FromSpannedFln, C: FromIterator<T>>(
+    items: &[SpannedValue],
+) -> DecodeResult<C> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| T::parse_spanned_fln(item).map_err(|e| e.in_index(i)))
+        .collect()
+}
+
+fn decode_spanned_set<T: FromSpannedFln, C: FromIterator<T>>(
+    value: &SpannedValue,
+) -> DecodeResult<C> {
+    match &value.kind {
+        SpannedValueKind::Constructor(con)
+            if con.path.is_empty() && con.name.get_ref() == "Set" =>
+        {
+            match con.args.as_slice() {
+                [list] => with_spanned_list(list, decode_spanned_list_items),
+                _ => {
+                    Err(DecodeError::new("`Set` expects a single list argument")
+                        .with_span(value.span))
+                }
+            }
+        }
+        SpannedValueKind::List(items) => decode_spanned_list_items(items),
+        _ => Err(DecodeError::unexpected_spanned_any(
+            value,
+            ["constructor `Set`", "list"],
+        )),
+    }
+}
+
 fn decode_spanned_set_all<T: FromSpannedFln, C: FromIterator<T>>(
     value: &SpannedValue,
 ) -> Result<C, DecodeErrors> {
@@ -811,21 +1248,59 @@ fn decode_spanned_set_all<T: FromSpannedFln, C: FromIterator<T>>(
     if let SpannedValueKind::List(items) = &value.kind {
         return decode_spanned_list_items_all(items);
     }
-    Err(DecodeErrors::from(DecodeError::unexpected_spanned(
+    Err(DecodeErrors::from(DecodeError::unexpected_spanned_any(
         value,
-        "constructor `Set` or list",
+        ["constructor `Set`", "list"],
     )))
+}
+
+impl<T: FromSpannedFln, const N: usize> FromSpannedFln for [T; N] {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        with_spanned_list(value, |items| {
+            if items.len() != N {
+                return Err(DecodeError::new(format!(
+                    "expected list of length {N}, got {}",
+                    items.len()
+                ))
+                .with_span(value.span));
+            }
+            let decoded: Vec<T> = decode_spanned_list_items(items)?;
+            decoded.try_into().map_err(|_| {
+                DecodeError::new(format!("expected list of length {N}")).with_span(value.span)
+            })
+        })
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        match &value.kind {
+            SpannedValueKind::List(items) => {
+                if items.len() != N {
+                    return Err(DecodeErrors::from(
+                        DecodeError::new(format!(
+                            "expected list of length {N}, got {}",
+                            items.len()
+                        ))
+                        .with_span(value.span),
+                    ));
+                }
+                let decoded: Vec<T> = decode_spanned_list_items_all(items)?;
+                decoded.try_into().map_err(|_| {
+                    DecodeErrors::from(
+                        DecodeError::new(format!("expected list of length {N}"))
+                            .with_span(value.span),
+                    )
+                })
+            }
+            _ => Err(DecodeErrors::from(DecodeError::unexpected_spanned(
+                value, "list",
+            ))),
+        }
+    }
 }
 
 impl<T: FromSpannedFln> FromSpannedFln for Vec<T> {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
-        with_spanned_list(value, |items| {
-            items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| T::parse_spanned_fln(item).map_err(|e| e.in_index(i)))
-                .collect()
-        })
+        with_spanned_list(value, decode_spanned_list_items)
     }
 
     fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
@@ -840,13 +1315,22 @@ impl<T: FromSpannedFln> FromSpannedFln for Vec<T> {
 
 impl<T: FromSpannedFln> FromSpannedFln for LinkedList<T> {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
-        with_spanned_list(value, |items| {
-            items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| T::parse_spanned_fln(item).map_err(|e| e.in_index(i)))
-                .collect()
-        })
+        with_spanned_list(value, decode_spanned_list_items)
+    }
+
+    fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
+        match &value.kind {
+            SpannedValueKind::List(items) => decode_spanned_list_items_all(items),
+            _ => Err(DecodeErrors::from(DecodeError::unexpected_spanned(
+                value, "list",
+            ))),
+        }
+    }
+}
+
+impl<T: FromSpannedFln> FromSpannedFln for VecDeque<T> {
+    fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+        with_spanned_list(value, decode_spanned_list_items)
     }
 
     fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
@@ -861,30 +1345,7 @@ impl<T: FromSpannedFln> FromSpannedFln for LinkedList<T> {
 
 impl<T: FromSpannedFln + Ord> FromSpannedFln for BTreeSet<T> {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
-        alt(
-            with_spanned_constructor("Set", value, |args| match args {
-                [list] => with_spanned_list(list, |items| {
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| T::parse_spanned_fln(item).map_err(|e| e.in_index(i)))
-                        .collect()
-                }),
-                _ => {
-                    Err(DecodeError::new("`Set` expects a single list argument")
-                        .with_span(value.span))
-                }
-            }),
-            || {
-                with_spanned_list(value, |items| {
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| T::parse_spanned_fln(item).map_err(|e| e.in_index(i)))
-                        .collect()
-                })
-            },
-        )
+        decode_spanned_set(value)
     }
 
     fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
@@ -894,30 +1355,7 @@ impl<T: FromSpannedFln + Ord> FromSpannedFln for BTreeSet<T> {
 
 impl<T: FromSpannedFln + Eq + Hash, S: BuildHasher + Default> FromSpannedFln for HashSet<T, S> {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
-        alt(
-            with_spanned_constructor("Set", value, |args| match args {
-                [list] => with_spanned_list(list, |items| {
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| T::parse_spanned_fln(item).map_err(|e| e.in_index(i)))
-                        .collect()
-                }),
-                _ => {
-                    Err(DecodeError::new("`Set` expects a single list argument")
-                        .with_span(value.span))
-                }
-            }),
-            || {
-                with_spanned_list(value, |items| {
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(i, item)| T::parse_spanned_fln(item).map_err(|e| e.in_index(i)))
-                        .collect()
-                })
-            },
-        )
+        decode_spanned_set(value)
     }
 
     fn parse_spanned_fln_all(value: &SpannedValue) -> Result<Self, DecodeErrors> {
@@ -928,46 +1366,44 @@ impl<T: FromSpannedFln + Eq + Hash, S: BuildHasher + Default> FromSpannedFln for
 fn decode_spanned_pair_list<K: FromSpannedFln, V: FromSpannedFln, C: FromIterator<(K, V)>>(
     value: &SpannedValue,
 ) -> DecodeResult<C> {
-    with_spanned_list(value, |items| {
-        items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| <(K, V)>::parse_spanned_fln(item).map_err(|e| e.in_index(i)))
-            .collect()
-    })
+    with_spanned_list(value, decode_spanned_list_items::<(K, V), C>)
 }
 
 fn decode_spanned_map_entries<K: FromSpannedFln, V: FromSpannedFln, C: FromIterator<(K, V)>>(
     value: &SpannedValue,
 ) -> DecodeResult<C> {
-    alt(
-        with_spanned_constructor("Map", value, |args| match args {
-            [list] => decode_spanned_pair_list(list),
-            _ => {
-                Err(DecodeError::new("`Map` expects a single list argument").with_span(value.span))
+    match &value.kind {
+        SpannedValueKind::Constructor(con)
+            if con.path.is_empty() && con.name.get_ref() == "Map" =>
+        {
+            match con.args.as_slice() {
+                [list] => decode_spanned_pair_list(list),
+                _ => {
+                    Err(DecodeError::new("`Map` expects a single list argument")
+                        .with_span(value.span))
+                }
             }
-        }),
-        || {
-            alt(decode_spanned_pair_list(value), || {
-                with_spanned_record(value, |fields, _| {
-                    fields
-                        .iter()
-                        .map(|field| {
-                            let key_val = SpannedValue::new(
-                                SpannedValueKind::string(field.name.get_ref().clone()),
-                                field.name.span(),
-                            );
-                            let k = K::parse_spanned_fln(&key_val)
-                                .map_err(|e| e.in_field(field.name.get_ref().clone()))?;
-                            let v = V::parse_spanned_fln(&field.value)
-                                .map_err(|e| e.in_field(field.name.get_ref().clone()))?;
-                            Ok((k, v))
-                        })
-                        .collect()
-                })
+        }
+        SpannedValueKind::List(items) => decode_spanned_list_items::<(K, V), C>(items),
+        SpannedValueKind::Record(fields) => fields
+            .iter()
+            .map(|field| {
+                let key_val = SpannedValue::new(
+                    SpannedValueKind::string(field.name.get_ref().clone()),
+                    field.name.span(),
+                );
+                let k = K::parse_spanned_fln(&key_val)
+                    .map_err(|e| e.in_field(field.name.get_ref().clone()))?;
+                let v = V::parse_spanned_fln(&field.value)
+                    .map_err(|e| e.in_field(field.name.get_ref().clone()))?;
+                Ok((k, v))
             })
-        },
-    )
+            .collect(),
+        _ => Err(DecodeError::unexpected_spanned_any(
+            value,
+            ["constructor `Map`", "list", "record"],
+        )),
+    }
 }
 
 fn decode_spanned_map_entries_all<K: FromSpannedFln, V: FromSpannedFln, C: FromIterator<(K, V)>>(
@@ -1118,13 +1554,432 @@ impl_tuple_from_spanned_fln!(
 #[cfg(feature = "uuid")]
 impl FromSpannedFln for Uuid {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
-        from_unspanned(value)
+        match &value.kind {
+            SpannedValueKind::Constructor(con)
+                if con.path.is_empty() && con.name.get_ref() == "Uuid" =>
+            {
+                match con.args.as_slice() {
+                    [arg] => match &arg.kind {
+                        SpannedValueKind::String { value: s, .. } => {
+                            parse_uuid(s).map_err(|e| e.with_span(arg.span).in_arg(0))
+                        }
+                        _ => Err(DecodeError::unexpected_spanned(arg, "string").in_arg(0)),
+                    },
+                    _ => Err(DecodeError::new("`Uuid` expects a single string argument")
+                        .with_span(value.span)),
+                }
+            }
+            SpannedValueKind::String { value: s, .. } => {
+                parse_uuid(s).map_err(|e| e.with_span(value.span))
+            }
+            _ => Err(DecodeError::unexpected_spanned_any(
+                value,
+                ["constructor `Uuid`", "string"],
+            )),
+        }
     }
 }
 
 #[cfg(feature = "chrono")]
 impl FromSpannedFln for DateTime<Utc> {
     fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
-        from_unspanned(value)
+        match &value.kind {
+            SpannedValueKind::Constructor(con)
+                if con.path.is_empty() && con.name.get_ref() == "Instant" =>
+            {
+                match con.args.as_slice() {
+                    [arg] => match &arg.kind {
+                        SpannedValueKind::String { value: s, .. } => {
+                            parse_utc_inst(s).map_err(|e| e.with_span(arg.span).in_arg(0))
+                        }
+                        _ => Err(DecodeError::unexpected_spanned(arg, "string").in_arg(0)),
+                    },
+                    _ => Err(
+                        DecodeError::new("`Instant` expects a single string argument")
+                            .with_span(value.span),
+                    ),
+                }
+            }
+            SpannedValueKind::String { value: s, .. } => {
+                parse_utc_inst(s).map_err(|e| e.with_span(value.span))
+            }
+            _ => Err(DecodeError::unexpected_spanned_any(
+                value,
+                ["constructor `Instant`", "string"],
+            )),
+        }
+    }
+}
+
+macro_rules! impl_from_spanned_fln_nonzero {
+    ($(($nz:ty, $prim:ty)),+ $(,)?) => {
+        $(
+            impl FromSpannedFln for $nz {
+                fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+                    let raw = <$prim>::parse_spanned_fln(value)?;
+                    Self::new(raw).ok_or_else(|| {
+                        DecodeError::new(concat!("expected non-zero `", stringify!($prim), "`"))
+                            .with_span(value.span)
+                    })
+                }
+            }
+        )+
+    };
+}
+
+impl_from_spanned_fln_nonzero!(
+    (NonZeroI8, i8),
+    (NonZeroI16, i16),
+    (NonZeroI32, i32),
+    (NonZeroI64, i64),
+    (NonZeroI128, i128),
+    (NonZeroIsize, isize),
+    (NonZeroU8, u8),
+    (NonZeroU16, u16),
+    (NonZeroU32, u32),
+    (NonZeroU64, u64),
+    (NonZeroU128, u128),
+    (NonZeroUsize, usize),
+);
+
+macro_rules! impl_from_spanned_fln_from_str {
+    ($(($ty:ty, $label:literal)),+ $(,)?) => {
+        $(
+            impl FromSpannedFln for $ty {
+                fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<Self> {
+                    match &value.kind {
+                        SpannedValueKind::String { value: s, .. } => {
+                            s.parse::<Self>().map_err(|_| {
+                                DecodeError::new(format!("invalid {}: {s:?}", $label))
+                                    .with_span(value.span)
+                            })
+                        }
+                        _ => Err(DecodeError::unexpected_spanned(value, "string")),
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_from_spanned_fln_from_str!(
+    (IpAddr, "IP address"),
+    (Ipv4Addr, "IPv4 address"),
+    (Ipv6Addr, "IPv6 address"),
+    (SocketAddr, "socket address"),
+    (SocketAddrV4, "IPv4 socket address"),
+    (SocketAddrV6, "IPv6 socket address"),
+);
+
+// ---------------------------------------------------------------------------
+// Standard FlattenFromSpannedFln implementations
+// ---------------------------------------------------------------------------
+
+impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Option<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        if T::has_any_field(dec) {
+            T::parse_flattened_spanned(dec).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        if T::has_any_field(dec) {
+            T::parse_flattened_spanned_all(dec).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Box<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        T::parse_flattened_spanned(dec).map(Self::new)
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        T::parse_flattened_spanned_all(dec).map(Self::new)
+    }
+}
+
+impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Arc<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        T::parse_flattened_spanned(dec).map(Self::new)
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        T::parse_flattened_spanned_all(dec).map(Self::new)
+    }
+}
+
+impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Rc<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        T::parse_flattened_spanned(dec).map(Self::new)
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        T::parse_flattened_spanned_all(dec).map(Self::new)
+    }
+}
+
+impl<T: FlattenFromSpannedFln> FlattenFromSpannedFln for Spanned<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        let span = dec.span();
+        T::parse_flattened_spanned(dec).map(|inner| Self::new(inner, span))
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        let span = dec.span();
+        T::parse_flattened_spanned_all(dec).map(|inner| Self::new(inner, span))
+    }
+}
+
+impl<V: FromSpannedFln> FlattenFromSpannedFln for BTreeMap<String, V> {
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        let mut out = Self::new();
+        for field in dec.take_remaining_fields() {
+            let key = field.name.get_ref();
+            let val = V::parse_spanned_fln(&field.value).map_err(|e| {
+                e.with_span_if_missing(field.value.span)
+                    .in_field(key.clone())
+            })?;
+            out.insert(key.clone(), val);
+        }
+        Ok(out)
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        let mut out = Self::new();
+        let mut errs = Vec::new();
+        for field in dec.take_remaining_fields() {
+            let key = field.name.get_ref();
+            match V::parse_spanned_fln_all(&field.value) {
+                Ok(val) => {
+                    out.insert(key.clone(), val);
+                }
+                Err(es) => {
+                    errs.extend(
+                        es.with_span_if_missing(field.value.span)
+                            .in_field(key.clone()),
+                    );
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(out)
+        } else {
+            Err(DecodeErrors::new(errs))
+        }
+    }
+}
+
+impl<V: FromSpannedFln, S: BuildHasher + Default> FlattenFromSpannedFln for HashMap<String, V, S> {
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        let mut out = Self::default();
+        for field in dec.take_remaining_fields() {
+            let key = field.name.get_ref();
+            let val = V::parse_spanned_fln(&field.value).map_err(|e| {
+                e.with_span_if_missing(field.value.span)
+                    .in_field(key.clone())
+            })?;
+            out.insert(key.clone(), val);
+        }
+        Ok(out)
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        let mut out = Self::default();
+        let mut errs = Vec::new();
+        for field in dec.take_remaining_fields() {
+            let key = field.name.get_ref();
+            match V::parse_spanned_fln_all(&field.value) {
+                Ok(val) => {
+                    out.insert(key.clone(), val);
+                }
+                Err(es) => {
+                    errs.extend(
+                        es.with_span_if_missing(field.value.span)
+                            .in_field(key.clone()),
+                    );
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(out)
+        } else {
+            Err(DecodeErrors::new(errs))
+        }
+    }
+}
+
+impl<V: FromSpannedFln> FlattenFromSpannedFln for BTreeMap<Spanned<String>, V> {
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        let mut out = Self::new();
+        for field in dec.take_remaining_fields() {
+            let key = field.name.get_ref();
+            let val = V::parse_spanned_fln(&field.value).map_err(|e| {
+                e.with_span_if_missing(field.value.span)
+                    .in_field(key.clone())
+            })?;
+            out.insert(field.name.clone(), val);
+        }
+        Ok(out)
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        let mut out = Self::new();
+        let mut errs = Vec::new();
+        for field in dec.take_remaining_fields() {
+            let key = field.name.get_ref();
+            match V::parse_spanned_fln_all(&field.value) {
+                Ok(val) => {
+                    out.insert(field.name.clone(), val);
+                }
+                Err(es) => {
+                    errs.extend(
+                        es.with_span_if_missing(field.value.span)
+                            .in_field(key.clone()),
+                    );
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(out)
+        } else {
+            Err(DecodeErrors::new(errs))
+        }
+    }
+}
+
+impl<V: FromSpannedFln, S: BuildHasher + Default> FlattenFromSpannedFln
+    for HashMap<Spanned<String>, V, S>
+{
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        let mut out = Self::default();
+        for field in dec.take_remaining_fields() {
+            let key = field.name.get_ref();
+            let val = V::parse_spanned_fln(&field.value).map_err(|e| {
+                e.with_span_if_missing(field.value.span)
+                    .in_field(key.clone())
+            })?;
+            out.insert(field.name.clone(), val);
+        }
+        Ok(out)
+    }
+
+    fn parse_flattened_spanned_all(
+        dec: &mut SpannedRecordDecoder<'_>,
+    ) -> Result<Self, DecodeErrors> {
+        let mut out = Self::default();
+        let mut errs = Vec::new();
+        for field in dec.take_remaining_fields() {
+            let key = field.name.get_ref();
+            match V::parse_spanned_fln_all(&field.value) {
+                Ok(val) => {
+                    out.insert(field.name.clone(), val);
+                }
+                Err(es) => {
+                    errs.extend(
+                        es.with_span_if_missing(field.value.span)
+                            .in_field(key.clone()),
+                    );
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(out)
+        } else {
+            Err(DecodeErrors::new(errs))
+        }
+    }
+}
+
+impl FlattenFromSpannedFln for SpannedValue {
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        let span = dec.span();
+        let fields = dec.take_remaining_fields().into_iter().cloned().collect();
+        Ok(Self::new(SpannedValueKind::Record(fields), span))
+    }
+}
+
+impl FlattenFromSpannedFln for Value {
+    fn has_any_field(dec: &SpannedRecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened_spanned(dec: &mut SpannedRecordDecoder<'_>) -> DecodeResult<Self> {
+        let map = dec
+            .take_remaining_fields()
+            .into_iter()
+            .map(|f| (f.name.get_ref().clone(), f.value.to_value()))
+            .collect();
+        Ok(Self::Record(map))
     }
 }

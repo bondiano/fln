@@ -8,8 +8,14 @@
 //! `fln-literals` so tooling (such as `flick fmt` or linters) never needs a
 //! hand-rolled string/comment scanner.
 
+use alloc::borrow::ToOwned as _;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use fln_literals::{
-    CommentKind, InterpolationMode, StringScanOutcome, raw_string_hashes,
+    CommentKind, InterpolationMode, StringScanOutcome, char_literal_end, raw_string_hashes,
     scan_block_comment_recover, scan_line_comment, scan_raw_string_recover, scan_string_recover,
 };
 
@@ -85,6 +91,13 @@ fn scan_comments_inner(source: &str, mut on_comment: impl FnMut(Comment) -> bool
                     return;
                 }
                 pos = end;
+            }
+            b'\'' => {
+                if let Some(end) = char_literal_end(source, pos) {
+                    pos = end;
+                } else {
+                    pos += 1;
+                }
             }
             b'"' => {
                 pos = match scan_string_recover(source, pos, InterpolationMode::Reject, |_| {}) {
@@ -264,6 +277,7 @@ impl<'src> Formatter<'src> {
             | SpannedValueKind::Int { .. }
             | SpannedValueKind::BigInt { .. }
             | SpannedValueKind::Float { .. }
+            | SpannedValueKind::Char { .. }
             | SpannedValueKind::String { .. } => self.format_leaf(node),
             SpannedValueKind::List(items) => {
                 self.format_delimited_seq("[", "]", node.span, items, false)
@@ -298,6 +312,7 @@ impl<'src> Formatter<'src> {
             | SpannedValueKind::Int { .. }
             | SpannedValueKind::BigInt { .. }
             | SpannedValueKind::Float { .. }
+            | SpannedValueKind::Char { .. }
             | SpannedValueKind::String { .. } => {
                 let leaf = spanned_leaf_doc(&node.kind);
                 let interior = self.take_before(node.span.end);
@@ -307,7 +322,8 @@ impl<'src> Formatter<'src> {
                 let (before, after) = split_leaf_comments(self.source, node.span, &interior);
                 let has_break = interior
                     .iter()
-                    .any(|&c| !is_single_line_block(self.source, c));
+                    .any(|&c| !is_single_line_block(self.source, c))
+                    || self.has_trailing_line_break(&after);
                 let mut parts = Vec::new();
                 if !before.is_empty() {
                     let target = after
@@ -330,7 +346,8 @@ impl<'src> Formatter<'src> {
                 let has_break = pre_head
                     .iter()
                     .chain(&post_con)
-                    .any(|&c| !is_single_line_block(self.source, c));
+                    .any(|&c| !is_single_line_block(self.source, c))
+                    || self.has_trailing_line_break(&post_con);
                 let mut parts = Vec::new();
                 if !pre_head.is_empty() {
                     self.push_leading_comments(&mut parts, &pre_head, None, head_start);
@@ -360,7 +377,7 @@ impl<'src> Formatter<'src> {
             return leaf;
         }
         let (before, after) = split_leaf_comments(self.source, node.span, &interior);
-        let after_has_line_comment = after.iter().any(|c| c.kind != CommentKind::Block);
+        let after_needs_parens = self.has_trailing_line_break(&after);
         let mut parts = Vec::new();
         if !before.is_empty() {
             let target = after
@@ -373,7 +390,7 @@ impl<'src> Formatter<'src> {
         if !after.is_empty() {
             self.push_inline_or_eol_comments(&mut parts, &after);
         }
-        if after_has_line_comment {
+        if after_needs_parens {
             Doc::concat(vec![
                 Doc::text("("),
                 Doc::nest(
@@ -769,10 +786,11 @@ impl<'src> Formatter<'src> {
             | SpannedValueKind::Int { .. }
             | SpannedValueKind::BigInt { .. }
             | SpannedValueKind::Float { .. }
+            | SpannedValueKind::Char { .. }
             | SpannedValueKind::String { .. } => {
                 let interior = self.slice_in(value.span.start, value.span.end);
                 let (before, after) = split_leaf_comments(self.source, value.span, interior);
-                let keeps_parens = after.iter().any(|c| c.kind != CommentKind::Block);
+                let keeps_parens = self.has_trailing_line_break(&after);
                 !keeps_parens
                     && before
                         .iter()
@@ -801,9 +819,8 @@ impl<'src> Formatter<'src> {
                     interior,
                 )
                 .unwrap_or_else(|| value.span.end.saturating_sub(1));
-                let keeps_parens = interior
-                    .iter()
-                    .any(|c| c.span.start > close && c.kind != CommentKind::Block);
+                let post_start = interior.partition_point(|c| c.span.start <= close);
+                let keeps_parens = self.has_trailing_line_break(&interior[post_start..]);
                 !keeps_parens && first.span.end <= open && !is_single_line_block(self.source, first)
             }
             SpannedValueKind::Constructor(con) => {
@@ -813,9 +830,8 @@ impl<'src> Formatter<'src> {
                     .last()
                     .map_or_else(|| con.name.span().end, |a| a.span.end);
                 let interior = self.slice_in(value.span.start, value.span.end);
-                let keeps_parens = interior
-                    .iter()
-                    .any(|c| c.span.start >= body_end && c.kind != CommentKind::Block);
+                let post_start = interior.partition_point(|c| c.span.start < body_end);
+                let keeps_parens = self.has_trailing_line_break(&interior[post_start..]);
                 !keeps_parens
                     && first.span.end <= head_start
                     && !is_single_line_block(self.source, first)
@@ -975,7 +991,7 @@ impl<'src> Formatter<'src> {
         if pre.is_empty() && post.is_empty() {
             return body;
         }
-        let post_has_line_comment = post.iter().any(|c| c.kind != CommentKind::Block);
+        let post_needs_parens = self.has_trailing_line_break(post);
         let mut parts = Vec::new();
         if !pre.is_empty() {
             self.push_leading_comments(&mut parts, pre, None, body_start);
@@ -984,7 +1000,7 @@ impl<'src> Formatter<'src> {
         if !post.is_empty() {
             self.push_inline_or_eol_comments(&mut parts, post);
         }
-        if post_has_line_comment {
+        if post_needs_parens {
             Doc::concat(vec![
                 Doc::text("("),
                 Doc::nest(
@@ -1080,10 +1096,40 @@ impl<'src> Formatter<'src> {
         }
     }
 
+    fn has_trailing_line_break(&self, comments: &[Comment]) -> bool {
+        if comments.iter().any(|c| c.kind != CommentKind::Block) {
+            return true;
+        }
+        for pair in comments.windows(2) {
+            if !is_single_line_block(self.source, pair[0])
+                || !same_line(self.source, pair[0].span.end, pair[1].span.start)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn push_inline_or_eol_comments(&self, parts: &mut Vec<Doc>, comments: &[Comment]) {
-        for &c in comments {
-            parts.push(Doc::text(" "));
-            parts.push(comment_doc(self.source, c));
+        let mut inline_after_expr = true;
+        for (idx, &c) in comments.iter().enumerate() {
+            if idx == 0 {
+                parts.push(Doc::text(" "));
+            } else {
+                let prev = comments[idx - 1];
+                if is_single_line_block(self.source, prev)
+                    && same_line(self.source, prev.span.end, c.span.start)
+                {
+                    parts.push(Doc::text(" "));
+                } else {
+                    parts.push(Doc::HardLine);
+                    if has_blank_line(self.source, prev.span.end, c.span.start) {
+                        parts.push(Doc::HardLine);
+                    }
+                    inline_after_expr = false;
+                }
+            }
+            parts.push(comment_doc_with_mode(self.source, c, inline_after_expr));
         }
     }
 }
@@ -1129,6 +1175,10 @@ fn first_non_paren_token_byte(source: &str, span: Span, comments: &[Comment]) ->
 }
 
 fn comment_doc(source: &str, comment: Comment) -> Doc {
+    comment_doc_with_mode(source, comment, false)
+}
+
+fn comment_doc_with_mode(source: &str, comment: Comment, inline_after_expr: bool) -> Doc {
     let raw = comment.text(source);
     match comment.kind {
         CommentKind::Line | CommentKind::Doc => Doc::text(raw.trim_end_matches([' ', '\r'])),
@@ -1144,20 +1194,28 @@ fn comment_doc(source: &str, comment: Comment) -> Doc {
             let mut lines = normalized.split('\n');
             let first = lines.next().unwrap_or("");
             let rest: Vec<&str> = lines.collect();
-            let base_indent = line_indent_at(source, comment.span.start);
+            let is_blank = |line: &str| line.bytes().all(|b| b == b' ' || b == b'\r');
             let min_cont_indent = rest
                 .iter()
-                .filter(|line| !line.bytes().all(|b| b == b' '))
+                .filter(|line| !is_blank(line))
                 .map(|line| line.bytes().take_while(|&b| b == b' ').count())
                 .min()
                 .unwrap_or(0);
-            let strip = base_indent.min(min_cont_indent);
+            // Inline multi-line block comments can follow a multi-line raw string whose closing
+            // delimiter sits at an arbitrary column unrelated to the current printer indent.
+            // Stripping `min_cont_indent` preserves relative indentation between continuation
+            // lines while guaranteeing idempotency across repeated formatting passes.
+            let strip = if inline_after_expr {
+                min_cont_indent
+            } else {
+                line_indent_at(source, comment.span.start).min(min_cont_indent)
+            };
 
             let mut parts = Vec::with_capacity(rest.len() * 2 + 1);
             parts.push(Doc::text(first.trim_end_matches([' ', '\r'])));
             for line in rest {
                 parts.push(Doc::HardLine);
-                if !line.bytes().all(|b| b == b' ') {
+                if !is_blank(line) {
                     let trimmed = line
                         .get(strip..)
                         .unwrap_or(line)

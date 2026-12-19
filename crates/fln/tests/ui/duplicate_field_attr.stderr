@@ -1,0 +1,5 @@
+error: duplicate `rename` attribute
+ --> tests/ui/duplicate_field_attr.rs:3:25
+  |
+3 |     #[fln(rename = "a", rename = "b")]
+  |                         ^^^^^^

@@ -2,8 +2,8 @@
 
 use fln_ast::{
     LayoutOptions, PageWidth, ParseLimits, RenderMode, collect_comments, format_text_with_limits,
-    parse_spanned_with_limits, parse_text_with_limits, try_pretty_spanned_text,
-    try_render_spanned_text,
+    parse_spanned_with_limits, parse_text_with_limits, pretty_spanned_with_header,
+    pretty_with_header, try_pretty_spanned_text, try_render_spanned_text,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -43,6 +43,16 @@ fuzz_target!(|data: &[u8]| {
         .expect("pretty spanned output must re-parse");
     assert_eq!(reparsed_pretty, orig_ast);
 
+    let with_hdr = pretty_with_header(&orig_ast, &["auto\ngenerated"], LayoutOptions::default());
+    let reparsed_hdr = parse_text_with_limits("hdr.fln", &with_hdr, FUZZ_LIMITS)
+        .expect("pretty_with_header output must re-parse");
+    assert_eq!(reparsed_hdr, orig_ast);
+
+    let sp_hdr = pretty_spanned_with_header(&spanned, &["line1\r\nline2"], LayoutOptions::flick());
+    let reparsed_sp_hdr = parse_text_with_limits("sp_hdr.fln", &sp_hdr, FUZZ_LIMITS)
+        .expect("pretty_spanned_with_header output must re-parse");
+    assert_eq!(reparsed_sp_hdr, orig_ast);
+
     let orig_comments: Vec<String> = collect_comments(src)
         .iter()
         .map(|c| normalize_comment(c.text(src)))
@@ -52,8 +62,23 @@ fuzz_target!(|data: &[u8]| {
         LayoutOptions::default(),
         LayoutOptions::flick(),
         LayoutOptions {
+            page_width: PageWidth::Unbounded,
+        },
+        LayoutOptions {
+            page_width: PageWidth::AvailablePerLine {
+                line_width: 40,
+                ribbon_fraction: 0.5,
+            },
+        },
+        LayoutOptions {
             page_width: PageWidth::AvailablePerLine {
                 line_width: 28,
+                ribbon_fraction: 1.0,
+            },
+        },
+        LayoutOptions {
+            page_width: PageWidth::AvailablePerLine {
+                line_width: 1,
                 ribbon_fraction: 1.0,
             },
         },
@@ -64,7 +89,10 @@ fuzz_target!(|data: &[u8]| {
             .expect("format_text succeeds on valid FLN");
         let reparsed = parse_text_with_limits("formatted.fln", &formatted, FUZZ_LIMITS)
             .unwrap_or_else(|e| panic!("formatted output failed to parse: {e}\n{formatted}"));
-        assert_eq!(reparsed, orig_ast, "AST changed:\nsrc:\n{src}\nfmt:\n{formatted}");
+        assert_eq!(
+            reparsed, orig_ast,
+            "AST changed:\nsrc:\n{src}\nfmt:\n{formatted}"
+        );
 
         let fmt_comments: Vec<String> = collect_comments(&formatted)
             .iter()

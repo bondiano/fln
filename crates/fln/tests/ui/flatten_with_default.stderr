@@ -1,0 +1,5 @@
+error: `#[fln(flatten)]` cannot be combined with `rename`, `alias`, `default`, or `with`
+ --> tests/ui/flatten_with_default.rs:4:5
+  |
+4 |     extra: std::collections::BTreeMap<String, String>,
+  |     ^^^^^

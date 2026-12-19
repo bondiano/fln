@@ -1,10 +1,12 @@
 //! Flick-compatible number and `BigInt` scanning, validation, and decoding.
 
-use std::borrow::Cow;
-use std::error::Error;
-use std::fmt;
-use std::fmt::Write as _;
-use std::str;
+use alloc::borrow::{Cow, ToOwned as _};
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::error::Error;
+use core::fmt;
+use core::fmt::Write as _;
+use core::str;
 
 /// Little-endian base 10^9 limb radix used by [`bigint_to_decimal`].
 const LIMB_BASE: u64 = 1_000_000_000;
@@ -139,6 +141,8 @@ pub struct ScannedNumber {
 /// Specific lexical error detected while scanning a numeric literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NumberErrorKind {
+    /// Input at `start` did not begin with an ASCII digit.
+    MissingDigits,
     /// Literal started with `.` before a digit (e.g. `.5`).
     LeadingDot,
     /// Literal ended with `.` without fractional digits (e.g. `5.`).
@@ -181,6 +185,7 @@ impl NumberError {
     /// Returns the human-readable diagnostic message matching Flick's rules.
     pub const fn message(self) -> &'static str {
         match self.kind {
+            NumberErrorKind::MissingDigits => "expected a numeric digit",
             NumberErrorKind::LeadingDot => {
                 "a number cannot start with `.`; write a leading `0`, e.g. `0.5`"
             }
@@ -259,6 +264,20 @@ fn scan_number_body(
     on_error: &mut impl FnMut(NumberError),
 ) -> ScannedNumber {
     let bytes = src.as_bytes();
+    if !bytes.get(start).is_some_and(u8::is_ascii_digit) {
+        let kind = NumberKind::Integer {
+            radix: Radix::Decimal,
+            suffix: None,
+        };
+        on_error(NumberError {
+            start,
+            end: start,
+            token_end: start,
+            kind: NumberErrorKind::MissingDigits,
+            number_kind: kind,
+        });
+        return ScannedNumber { end: start, kind };
+    }
 
     let mut pos = start;
     let mut problem: Option<(usize, usize, NumberErrorKind)> = None;
@@ -375,8 +394,10 @@ fn scan_suffix(
     let suffix_str = &src[suffix_start..*pos];
     if suffix_str == "n" {
         let legacy = radix == Radix::Decimal && bytes[start] == b'0' && *pos - start > 2;
-        if !integer_only || legacy {
-            problem.get_or_insert((start, *pos, NumberErrorKind::InvalidBigInt));
+        if (!integer_only || legacy)
+            && (problem.is_none() || matches!(problem, Some((_, _, NumberErrorKind::LeadingZero))))
+        {
+            *problem = Some((start, *pos, NumberErrorKind::InvalidBigInt));
         }
         return NumberKind::BigInt { radix };
     }
@@ -580,6 +601,16 @@ fn clean_digits<'a>(stem: &'a str, buf: &'a mut [u8; CLEAN_STACK_BUF]) -> Cow<'a
     Cow::Owned(stem.chars().filter(|&c| c != '_').collect())
 }
 
+#[inline]
+fn is_clean_radix_digits(digits: &str, base: u32) -> bool {
+    !digits.is_empty() && digits.bytes().all(|b| is_base_digit(b, base))
+}
+
+#[inline]
+fn is_clean_decimal_digits(digits: &str) -> bool {
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Returns `true` if `text` is lexically written as an integer literal: in a
 /// radix (`0x`/`0o`/`0b`), or decimal digits with no fraction, exponent, or
 /// fractional suffix (`f32`), regardless of whether its value fits in 128 bits.
@@ -589,11 +620,12 @@ pub fn is_integer_literal(text: &str) -> bool {
         return false;
     }
     let mut buf = [0_u8; CLEAN_STACK_BUF];
-    let digits = clean_digits(stem, &mut buf);
-    if let Some((base, rest)) = radix(&digits) {
-        !rest.is_empty() && rest.bytes().all(|b| is_base_digit(b, base))
+    if let Some((base, rest)) = radix(stem) {
+        let cleaned = clean_digits(rest, &mut buf);
+        is_clean_radix_digits(&cleaned, base)
     } else {
-        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+        let cleaned = clean_digits(stem, &mut buf);
+        is_clean_decimal_digits(&cleaned)
     }
 }
 
@@ -601,14 +633,22 @@ pub fn is_integer_literal(text: &str) -> bool {
 pub fn number_value(text: &str) -> Option<f64> {
     let (stem, _) = split_number_suffix(text);
     let mut buf = [0_u8; CLEAN_STACK_BUF];
-    let digits = clean_digits(stem, &mut buf);
-    match radix(&digits) {
+    if let Some((base, rest)) = radix(stem) {
+        let cleaned = clean_digits(rest, &mut buf);
+        if !is_clean_radix_digits(&cleaned, base) {
+            return None;
+        }
         #[expect(
             clippy::cast_precision_loss,
             reason = "u128 -> f64 rounds to nearest-even, matching JS/Flick semantics"
         )]
-        Some((base, rest)) => u128::from_str_radix(rest, base).ok().map(|v| v as f64),
-        None => digits.parse().ok(),
+        u128::from_str_radix(&cleaned, base).ok().map(|v| v as f64)
+    } else {
+        if !stem.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        let cleaned = clean_digits(stem, &mut buf);
+        cleaned.parse().ok()
     }
 }
 
@@ -616,14 +656,22 @@ pub fn number_value(text: &str) -> Option<f64> {
 pub fn float32_value(text: &str) -> Option<f32> {
     let (stem, _) = split_number_suffix(text);
     let mut buf = [0_u8; CLEAN_STACK_BUF];
-    let digits = clean_digits(stem, &mut buf);
-    match radix(&digits) {
+    if let Some((base, rest)) = radix(stem) {
+        let cleaned = clean_digits(rest, &mut buf);
+        if !is_clean_radix_digits(&cleaned, base) {
+            return None;
+        }
         #[expect(
             clippy::cast_precision_loss,
             reason = "single rounding to binary32 matches IEEE 754 / Flick semantics"
         )]
-        Some((base, rest)) => u128::from_str_radix(rest, base).ok().map(|v| v as f32),
-        None => digits.parse().ok(),
+        u128::from_str_radix(&cleaned, base).ok().map(|v| v as f32)
+    } else {
+        if !stem.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        let cleaned = clean_digits(stem, &mut buf);
+        cleaned.parse().ok()
     }
 }
 
@@ -634,13 +682,18 @@ pub fn integer_value(text: &str) -> Option<i128> {
         return None;
     }
     let mut buf = [0_u8; CLEAN_STACK_BUF];
-    let digits = clean_digits(stem, &mut buf);
-    match radix(&digits) {
-        Some((base, rest)) => i128::from_str_radix(rest, base).ok(),
-        None if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-            digits.parse().ok()
+    if let Some((base, rest)) = radix(stem) {
+        let cleaned = clean_digits(rest, &mut buf);
+        if !is_clean_radix_digits(&cleaned, base) {
+            return None;
         }
-        None => None,
+        i128::from_str_radix(&cleaned, base).ok()
+    } else {
+        let cleaned = clean_digits(stem, &mut buf);
+        if !is_clean_decimal_digits(&cleaned) {
+            return None;
+        }
+        cleaned.parse().ok()
     }
 }
 
@@ -651,13 +704,18 @@ pub fn unsigned_integer_value(text: &str) -> Option<u128> {
         return None;
     }
     let mut buf = [0_u8; CLEAN_STACK_BUF];
-    let digits = clean_digits(stem, &mut buf);
-    match radix(&digits) {
-        Some((base, rest)) => u128::from_str_radix(rest, base).ok(),
-        None if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-            digits.parse().ok()
+    if let Some((base, rest)) = radix(stem) {
+        let cleaned = clean_digits(rest, &mut buf);
+        if !is_clean_radix_digits(&cleaned, base) {
+            return None;
         }
-        None => None,
+        u128::from_str_radix(&cleaned, base).ok()
+    } else {
+        let cleaned = clean_digits(stem, &mut buf);
+        if !is_clean_decimal_digits(&cleaned) {
+            return None;
+        }
+        cleaned.parse().ok()
     }
 }
 
@@ -679,8 +737,11 @@ pub fn bigint_digits(text: &str) -> String {
 /// Decodes cleaned unsigned `BigInt` digits (as produced by [`bigint_digits`]) into `i128` if it fits.
 pub fn bigint_digits_value(digits: &str) -> Option<i128> {
     match radix(digits) {
-        Some((base, rest)) => i128::from_str_radix(rest, base).ok(),
-        None => digits.parse().ok(),
+        Some((base, rest)) if is_clean_radix_digits(rest, base) => {
+            i128::from_str_radix(rest, base).ok()
+        }
+        None if is_clean_decimal_digits(digits) => digits.parse().ok(),
+        Some(_) | None => None,
     }
 }
 
@@ -688,8 +749,11 @@ pub fn bigint_digits_value(digits: &str) -> Option<i128> {
 pub fn bigint_signed_digits_value(digits: &str) -> Option<i128> {
     if let Some(rest) = digits.strip_prefix('-') {
         let mag = match radix(rest) {
-            Some((base, body)) => u128::from_str_radix(body, base).ok()?,
-            None => rest.parse::<u128>().ok()?,
+            Some((base, body)) if is_clean_radix_digits(body, base) => {
+                u128::from_str_radix(body, base).ok()?
+            }
+            None if is_clean_decimal_digits(rest) => rest.parse::<u128>().ok()?,
+            Some(_) | None => return None,
         };
         if mag == i128::MIN.unsigned_abs() {
             Some(i128::MIN)
@@ -705,8 +769,19 @@ pub fn bigint_signed_digits_value(digits: &str) -> Option<i128> {
 pub fn bigint_value(text: &str) -> Option<i128> {
     let rest = text.strip_suffix('n')?;
     let mut buf = [0_u8; CLEAN_STACK_BUF];
-    let digits = clean_digits(rest, &mut buf);
-    bigint_digits_value(&digits)
+    if let Some((base, body)) = radix(rest) {
+        let cleaned = clean_digits(body, &mut buf);
+        if !is_clean_radix_digits(&cleaned, base) {
+            return None;
+        }
+        i128::from_str_radix(&cleaned, base).ok()
+    } else {
+        let cleaned = clean_digits(rest, &mut buf);
+        if !is_clean_decimal_digits(&cleaned) {
+            return None;
+        }
+        cleaned.parse().ok()
+    }
 }
 
 /// Converts cleaned unsigned `BigInt` digits (decimal, `0x`, `0o`, or `0b`) of
@@ -836,7 +911,13 @@ mod tests {
         }
 
         // Malformed BigInts preserve NumberKind::BigInt even when an earlier error fired.
-        for bad_big in ["010n", "0_1n", "0xn", "1__0n", "1.5n"] {
+        for (bad_big, expected_kind) in [
+            ("010n", NumberErrorKind::InvalidBigInt),
+            ("0_1n", NumberErrorKind::InvalidBigInt),
+            ("0xn", NumberErrorKind::MissingRadixDigits),
+            ("1__0n", NumberErrorKind::InvalidSeparator),
+            ("1.5n", NumberErrorKind::InvalidBigInt),
+        ] {
             let mut errs = Vec::new();
             let scanned = scan_number_recover(bad_big, 0, |e| errs.push(e));
             assert_eq!(scanned.end, bad_big.len(), "{bad_big}");
@@ -846,8 +927,38 @@ mod tests {
                 scanned.kind
             );
             assert_eq!(errs.len(), 1, "{bad_big}");
+            assert_eq!(errs[0].kind, expected_kind, "{bad_big}");
             assert_eq!(errs[0].number_kind, scanned.kind, "{bad_big}");
         }
+
+        // Non-digit starts are rejected with MissingDigits.
+        for non_num in ["", "e5", "n", "i32", "f32", "abc"] {
+            let err = scan_number(non_num, 0).expect_err(non_num);
+            assert_eq!(err.kind, NumberErrorKind::MissingDigits, "{non_num}");
+            assert_eq!(err.start, 0, "{non_num}");
+            assert_eq!(err.end, 0, "{non_num}");
+        }
+
+        // Decoders reject Rust-only non-Flick forms.
+        for bad in [
+            "NaN", "inf", "-inf", "+1", "-1", ".5", "0x+1", "0x-1", "0_x_1",
+        ] {
+            assert_eq!(number_value(bad), None, "number_value({bad})");
+            assert_eq!(float32_value(bad), None, "float32_value({bad})");
+        }
+        for bad in ["0x+1", "0x-1", "0_x_1", "+42", "-42"] {
+            assert_eq!(integer_value(bad), None, "integer_value({bad})");
+            assert_eq!(
+                unsigned_integer_value(bad),
+                None,
+                "unsigned_integer_value({bad})"
+            );
+            assert_eq!(bigint_digits_value(bad), None, "bigint_digits_value({bad})");
+        }
+        assert_eq!(bigint_signed_digits_value("-+42"), None);
+        assert_eq!(bigint_signed_digits_value("-0x+1"), None);
+        assert_eq!(bigint_value("+1n"), None);
+        assert_eq!(bigint_value("0_x_1n"), None);
 
         // Leading dot with bad tail emits both inner error and LeadingDot in recover mode.
         let mut errs = Vec::new();

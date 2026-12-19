@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use fln::serde::{
     from_spanned_str, from_spanned_value, from_str, from_value, to_string, to_string_pretty,
@@ -412,4 +412,93 @@ fn serialization_rejects_non_finite_floats_strict_ints_and_invalid_struct_fields
         to_string(&placeholder_map).expect("map fallback"),
         r#"Map [("_1", 7)]"#
     );
+}
+
+#[test]
+fn serde_tuple_length_span_f32_char_set_map_variant_hashmap_and_zero_copy() {
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct Pair(i32, i32);
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(untagged)]
+    enum Untagged {
+        Nums(Vec<i32>),
+        Text(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    enum Op {
+        Map(Vec<(String, i32)>),
+        Other,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct SmallPort {
+        #[allow(dead_code)]
+        port: u16,
+    }
+
+    // Exact tuple / array / tuple-struct / Span length enforcement in both unspanned and spanned.
+    assert!(from_str::<(i32, i32)>("t", "(1, 2, 3)").is_err());
+    assert!(from_spanned_str::<(i32, i32)>("t", "(1, 2, 3)").is_err());
+    assert!(from_str::<[i32; 2]>("a", "[1, 2, 3]").is_err());
+    assert!(from_spanned_str::<[i32; 2]>("a", "[1, 2, 3]").is_err());
+    assert!(from_str::<Pair>("p", "Pair 1 2 3").is_err());
+    assert!(from_spanned_str::<Pair>("p", "Pair 1 2 3").is_err());
+    assert!(from_str::<Span>("sp", "(1, 2, 3)").is_err());
+    assert!(from_spanned_str::<Span>("sp", "(1, 2, 3)").is_err());
+
+    // f32 overflow is rejected rather than becoming `f32::INFINITY`.
+    assert!(from_str::<f32>("ovf", "1e308").is_err());
+    assert!(from_spanned_str::<f32>("ovf", "1e308").is_err());
+
+    // `char` serializes to `'z'` and deserializes both `'z'` and legacy `"z"`.
+    assert_eq!(to_string(&'z'), Ok("'z'".to_owned()));
+    assert_eq!(from_str::<char>("c", "'z'"), Ok('z'));
+    assert_eq!(from_str::<char>("c_old", r#""z""#), Ok('z'));
+    assert_eq!(from_spanned_str::<char>("c", "'z'"), Ok('z'));
+    assert_eq!(from_spanned_str::<char>("c_old", r#""z""#), Ok('z'));
+
+    // `Set [...]` works through `deserialize_any` (e.g. `#[serde(untagged)]`).
+    assert_eq!(
+        from_str::<Untagged>("set", "Set [1, 2, 3]"),
+        Ok(Untagged::Nums(vec![1, 2, 3]))
+    );
+    assert_eq!(
+        from_spanned_str::<Untagged>("set", "Set [1, 2, 3]"),
+        Ok(Untagged::Nums(vec![1, 2, 3]))
+    );
+
+    // An enum variant literally named `Map` is NOT hijacked by `Map [(k, v)]` decoding.
+    let op = Op::Map(vec![("a".to_owned(), 1), ("b".to_owned(), 2)]);
+    let op_str = to_string(&op).expect("serializes");
+    assert_eq!(op_str, r#"Map [("a", 1), ("b", 2)]"#);
+    assert_eq!(from_str::<Op>("op", &op_str), Ok(op.clone()));
+    assert_eq!(from_spanned_str::<Op>("op", &op_str), Ok(op));
+
+    // `HashMap` fallback into `Map [...]` is deterministic (sorted by rendered key).
+    let mut hm: HashMap<String, i32> = HashMap::new();
+    hm.insert("bad-z".to_owned(), 3);
+    hm.insert("bad-a".to_owned(), 1);
+    hm.insert("bad-m".to_owned(), 2);
+    assert_eq!(
+        to_string(&hm).expect("sorted map fallback"),
+        r#"Map [("bad-a", 1), ("bad-m", 2), ("bad-z", 3)]"#
+    );
+
+    // Zero-copy `&str` deserialization from `Value` and `SpannedValue`.
+    let ast = parse_text("z", r#""borrowed""#).expect("ast");
+    let borrowed: &str = from_value(&ast).expect("zero-copy from Value");
+    assert_eq!(borrowed, "borrowed");
+
+    let sp_ast = parse_spanned("z", r#""borrowed""#).expect("sp_ast");
+    let sp_borrowed: &str = from_spanned_value(&sp_ast).expect("zero-copy from SpannedValue");
+    assert_eq!(sp_borrowed, "borrowed");
+
+    // `SerdeError::render` formats a caret snippet when a span is present.
+    let bad_src = "{ port = 99999 }";
+    let err = from_spanned_str::<SmallPort>("cfg.fln", bad_src).expect_err("overflow");
+    let rendered = err.render("cfg.fln", bad_src);
+    assert!(rendered.contains("cfg.fln:1:10"), "got:\n{rendered}");
+    assert!(rendered.contains("^^^^^"), "got:\n{rendered}");
 }

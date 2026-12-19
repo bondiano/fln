@@ -1,0 +1,5 @@
+error: `#[fln(transparent)]` cannot be combined with `constructor`, `module`, `deny_unknown_fields`, or `rename_all`
+ --> tests/ui/transparent_conflicts.rs:2:7
+  |
+2 | #[fln(transparent, deny_unknown_fields)]
+  |       ^^^^^^^^^^^

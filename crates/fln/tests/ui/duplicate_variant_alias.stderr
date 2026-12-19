@@ -1,0 +1,5 @@
+error: duplicate constructor name `Beta` in enum
+ --> tests/ui/duplicate_variant_alias.rs:5:5
+  |
+5 |     Beta,
+  |     ^^^^

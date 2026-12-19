@@ -21,9 +21,10 @@
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::slice::Iter as SliceIter;
 use std::vec::IntoIter;
 
-use fln_ast::{ParseError, Span, SpannedValue, Value};
+use fln_ast::{ParseError, Span, SpannedValue, Value, render_diagnostic};
 
 /// Result alias returned by [`FromFln`](crate::FromFln),
 /// [`FromSpannedFln`](crate::FromSpannedFln), and AST decoder combinators.
@@ -94,6 +95,21 @@ impl DecodeError {
         Self {
             message: format!("Unexpected {}", value.kind_name()),
             expected: vec![expected_label.into()],
+            span: Some(value.span),
+            path: Vec::new(),
+        }
+    }
+
+    /// Creates a decoding error reporting an unexpected [`SpannedValue`] kind
+    /// and multiple expected labels, attaching its source [`Span`].
+    pub fn unexpected_spanned_any<I, S>(value: &SpannedValue, expected_labels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            message: format!("Unexpected {}", value.kind_name()),
+            expected: expected_labels.into_iter().map(Into::into).collect(),
             span: Some(value.span),
             path: Vec::new(),
         }
@@ -173,10 +189,47 @@ impl DecodeError {
         self.push_path(PathSegment::Constructor(name.into()))
     }
 
-    /// Combines two failures from an alternative branch, preserving both expected label lists
-    /// and keeping the second branch's error message.
+    /// Appends expected labels to this error, deduplicating while preserving order.
+    pub fn with_expected<I, S>(mut self, labels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for label in labels {
+            let text = label.into();
+            if !self.expected.contains(&text) {
+                self.expected.push(text);
+            }
+        }
+        self
+    }
+
+    /// Formats this decoding error with a highlighted source line snippet when a
+    /// [`Span`] is attached, including the structural path and expected labels.
+    pub fn render(&self, source_name: &str, source: &str) -> String {
+        let mut header = String::new();
+        if !self.path.is_empty() {
+            header.push_str("at ");
+            format_path_into(&self.path, &mut header);
+            header.push_str(": ");
+        }
+        header.push_str(&self.message);
+        render_diagnostic(source_name, source, self.span, &header, &self.expected)
+    }
+
+    /// Combines two failures from an alternative branch.
+    ///
+    /// Preserves a deeper inner error (non-empty structural path) over a shallow
+    /// fallback failure, and deduplicates accumulated expected labels.
     pub fn combine(mut self, other: Self) -> Self {
-        self.expected.extend(other.expected);
+        if self.path.len() > other.path.len() {
+            return self;
+        }
+        for label in other.expected {
+            if !self.expected.contains(&label) {
+                self.expected.push(label);
+            }
+        }
         let path = if other.path.is_empty() {
             self.path
         } else {
@@ -187,6 +240,29 @@ impl DecodeError {
             expected: self.expected,
             span: other.span.or(self.span),
             path,
+        }
+    }
+}
+
+pub(crate) fn format_path_into(path: &[PathSegment], out: &mut String) {
+    use std::fmt::Write as _;
+
+    for (idx, seg) in path.iter().enumerate() {
+        match seg {
+            PathSegment::Field(name) if idx == 0 => out.push_str(name),
+            PathSegment::Field(name) => {
+                let _ = write!(out, ".{name}");
+            }
+            PathSegment::Index(i) => {
+                let _ = write!(out, "[{i}]");
+            }
+            PathSegment::Arg(i) => {
+                let _ = write!(out, "#{i}");
+            }
+            PathSegment::Constructor(name) if idx == 0 => out.push_str(name),
+            PathSegment::Constructor(name) => {
+                let _ = write!(out, "::{name}");
+            }
         }
     }
 }
@@ -226,7 +302,7 @@ impl StdError for DecodeError {}
 
 /// Collection of multiple [`DecodeError`] diagnostics gathered across sibling
 /// fields or elements.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[must_use]
 pub struct DecodeErrors {
     errors: Vec<DecodeError>,
@@ -241,6 +317,11 @@ impl DecodeErrors {
     /// Returns the accumulated decoding errors.
     pub fn errors(&self) -> &[DecodeError] {
         &self.errors
+    }
+
+    /// Iterates over the accumulated [`DecodeError`]s.
+    pub fn iter(&self) -> SliceIter<'_, DecodeError> {
+        self.errors.iter()
     }
 
     /// Consumes this collection and returns the underlying vector.
@@ -261,6 +342,26 @@ impl DecodeErrors {
     /// Appends a [`DecodeError`] to this collection.
     pub fn push(&mut self, error: DecodeError) {
         self.errors.push(error);
+    }
+
+    /// Prepends an arbitrary [`PathSegment`] to every contained error.
+    pub fn push_path(mut self, segment: PathSegment) -> Self {
+        if let Some((last, init)) = self.errors.split_last_mut() {
+            for err in init {
+                err.path.insert(0, segment.clone());
+            }
+            last.path.insert(0, segment);
+        }
+        self
+    }
+
+    /// Formats every contained error with source line snippets, separated by blank lines.
+    pub fn render(&self, source_name: &str, source: &str) -> String {
+        self.errors
+            .iter()
+            .map(|err| err.render(source_name, source))
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// Prepends a [`PathSegment::Field`] to every contained error.
@@ -335,6 +436,15 @@ impl IntoIterator for DecodeErrors {
     }
 }
 
+impl<'a> IntoIterator for &'a DecodeErrors {
+    type Item = &'a DecodeError;
+    type IntoIter = SliceIter<'a, DecodeError>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.errors.iter()
+    }
+}
+
 impl fmt::Display for DecodeErrors {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (idx, err) in self.errors.iter().enumerate() {
@@ -369,6 +479,58 @@ pub enum Error {
     Parse(ParseError),
     /// Type or schema error while decoding an AST into a Rust value.
     Decode(DecodeError),
+}
+
+impl Error {
+    /// Returns the source [`Span`] associated with this error, if available.
+    pub const fn span(&self) -> Option<Span> {
+        match self {
+            Self::Parse(err) => Some(err.span()),
+            Self::Decode(err) => err.span(),
+        }
+    }
+
+    /// Returns the structural [`PathSegment`] trail if this is a decode error.
+    pub fn path(&self) -> Option<&[PathSegment]> {
+        match self {
+            Self::Parse(_) => None,
+            Self::Decode(err) => Some(err.path()),
+        }
+    }
+
+    /// Returns `true` if this is [`Error::Parse`].
+    pub const fn is_parse(&self) -> bool {
+        matches!(self, Self::Parse(_))
+    }
+
+    /// Returns `true` if this is [`Error::Decode`].
+    pub const fn is_decode(&self) -> bool {
+        matches!(self, Self::Decode(_))
+    }
+
+    /// Borrows the inner [`ParseError`] if this is [`Error::Parse`].
+    pub const fn as_parse(&self) -> Option<&ParseError> {
+        match self {
+            Self::Parse(err) => Some(err),
+            Self::Decode(_) => None,
+        }
+    }
+
+    /// Borrows the inner [`DecodeError`] if this is [`Error::Decode`].
+    pub const fn as_decode(&self) -> Option<&DecodeError> {
+        match self {
+            Self::Parse(_) => None,
+            Self::Decode(err) => Some(err),
+        }
+    }
+
+    /// Formats this error with a highlighted source line snippet.
+    pub fn render(&self, source_name: &str, source: &str) -> String {
+        match self {
+            Self::Parse(err) => err.render(source),
+            Self::Decode(err) => err.render(source_name, source),
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -410,6 +572,51 @@ pub enum Errors {
     Parse(ParseError),
     /// One or more type or schema errors collected while decoding an AST.
     Decode(DecodeErrors),
+}
+
+impl Errors {
+    /// Returns `true` if this is [`Errors::Parse`].
+    pub const fn is_parse(&self) -> bool {
+        matches!(self, Self::Parse(_))
+    }
+
+    /// Returns `true` if this is [`Errors::Decode`].
+    pub const fn is_decode(&self) -> bool {
+        matches!(self, Self::Decode(_))
+    }
+
+    /// Borrows the inner [`ParseError`] if this is [`Errors::Parse`].
+    pub const fn as_parse(&self) -> Option<&ParseError> {
+        match self {
+            Self::Parse(err) => Some(err),
+            Self::Decode(_) => None,
+        }
+    }
+
+    /// Borrows the inner [`DecodeErrors`] if this is [`Errors::Decode`].
+    pub const fn as_decode(&self) -> Option<&DecodeErrors> {
+        match self {
+            Self::Parse(_) => None,
+            Self::Decode(errs) => Some(errs),
+        }
+    }
+
+    /// Formats all errors with highlighted source line snippets.
+    pub fn render(&self, source_name: &str, source: &str) -> String {
+        match self {
+            Self::Parse(err) => err.render(source),
+            Self::Decode(errs) => errs.render(source_name, source),
+        }
+    }
+}
+
+impl From<Error> for Errors {
+    fn from(err: Error) -> Self {
+        match err {
+            Error::Parse(e) => Self::Parse(e),
+            Error::Decode(e) => Self::Decode(DecodeErrors::from(e)),
+        }
+    }
 }
 
 impl fmt::Display for Errors {

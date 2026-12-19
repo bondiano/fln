@@ -1,11 +1,15 @@
 //! Arbitrary-precision signed integer values for FLN `BigInt` literals (`42n`, `-10n`).
 
-use std::cmp::Ordering;
-use std::error::Error;
-use std::fmt;
-use std::str::FromStr;
+use alloc::borrow::ToOwned as _;
+use alloc::format;
+use alloc::string::{String, ToString};
+use core::cmp::Ordering;
+use core::error::Error;
+use core::fmt;
+use core::ops::Neg;
+use core::str::FromStr;
 
-use fln_literals::{bigint_digits, bigint_to_decimal};
+use fln_literals::{bigint_to_decimal, radix};
 
 /// Error returned when parsing a [`BigInt`] from text fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,13 +56,32 @@ impl BigInt {
             Some(tail) => (true, tail),
             None => (false, input),
         };
-        let cleaned = bigint_digits(rest);
+        let body = rest.strip_suffix('n').unwrap_or(rest);
+        let Some(cleaned) = clean_bigint_body(body) else {
+            return Err(BigIntError::new(format!(
+                "invalid BigInt literal: {input:?}"
+            )));
+        };
         let Some(magnitude) = bigint_to_decimal(&cleaned) else {
             return Err(BigIntError::new(format!(
                 "invalid BigInt literal: {input:?}"
             )));
         };
         Ok(Self::from_sign_and_decimal(negative, magnitude))
+    }
+
+    /// Internal constructor used by compile-time `fln-macros` literal expansion.
+    ///
+    /// Expects a canonical base-10 string as returned by [`BigInt::as_str`].
+    #[doc(hidden)]
+    pub fn __from_macro_decimal(decimal: &'static str) -> Self {
+        debug_assert!(
+            Self::parse(decimal).is_ok_and(|parsed| parsed.as_str() == decimal),
+            "macro BigInt literal must be canonical base-10: {decimal:?}"
+        );
+        Self {
+            decimal: decimal.to_owned(),
+        }
     }
 
     pub(crate) fn from_sign_and_decimal(negative: bool, magnitude: String) -> Self {
@@ -107,6 +130,11 @@ impl BigInt {
 
     /// Converts this `BigInt` into `i128` if it fits within `i128::MIN..=i128::MAX`.
     pub fn to_i128(&self) -> Option<i128> {
+        self.decimal.parse().ok()
+    }
+
+    /// Converts this `BigInt` into `u128` if it fits within `0..=u128::MAX`.
+    pub fn to_u128(&self) -> Option<u128> {
         self.decimal.parse().ok()
     }
 
@@ -160,6 +188,66 @@ impl fmt::Display for BigInt {
     }
 }
 
+impl Default for BigInt {
+    fn default() -> Self {
+        Self {
+            decimal: "0".to_owned(),
+        }
+    }
+}
+
+impl Neg for BigInt {
+    type Output = Self;
+
+    fn neg(self) -> Self::Output {
+        self.negate()
+    }
+}
+
+impl Neg for &BigInt {
+    type Output = BigInt;
+
+    fn neg(self) -> Self::Output {
+        self.clone().negate()
+    }
+}
+
+fn clean_bigint_body(body: &str) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let (prefix, digits) = if let Some((base, rest)) = radix(body) {
+        let p = match base {
+            2 => "0b",
+            8 => "0o",
+            16 => "0x",
+            _ => "",
+        };
+        (p, rest)
+    } else {
+        ("", body)
+    };
+    let bytes = digits.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'_' || bytes[bytes.len() - 1] == b'_' {
+        return None;
+    }
+    let mut prev_underscore = false;
+    let mut out = String::with_capacity(prefix.len() + digits.len());
+    out.push_str(prefix);
+    for &b in bytes {
+        if b == b'_' {
+            if prev_underscore {
+                return None;
+            }
+            prev_underscore = true;
+        } else {
+            prev_underscore = false;
+            out.push(char::from(b));
+        }
+    }
+    Some(out)
+}
+
 macro_rules! impl_from_primitive_int {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -174,7 +262,9 @@ macro_rules! impl_from_primitive_int {
     };
 }
 
-impl_from_primitive_int!(i8, i16, i32, i64, i128, u8, u16, u32, u64, u128);
+impl_from_primitive_int!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
 
 #[cfg(test)]
 mod tests {

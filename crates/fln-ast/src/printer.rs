@@ -7,14 +7,24 @@
 //! and non-nullary constructor applications are automatically parenthesized
 //! when emitted as constructor arguments.
 
+use alloc::borrow::ToOwned as _;
+use alloc::boxed::Box;
+#[cfg(not(feature = "std"))]
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::error::Error;
+use core::fmt;
+use core::mem;
+#[cfg(feature = "std")]
 use std::collections::HashSet;
-use std::error::Error;
-use std::fmt;
 
 use fln_literals::{
-    InterpolationMode, NumSuffix, NumberKind, StringScanOutcome, StringStyle, decode_string,
-    escape_string, float32_value, is_valid_con, is_valid_record_field, number_value, scan_number,
-    scan_raw_string, scan_string, unsigned_integer_value,
+    InterpolationMode, NumSuffix, NumberKind, StringScanOutcome, StringStyle, decode_char,
+    decode_string, escape_char, escape_string, float32_value, is_valid_con, is_valid_record_field,
+    number_value, scan_char, scan_number, scan_raw_string, scan_string, unsigned_integer_value,
 };
 
 use crate::bigint::BigInt;
@@ -272,6 +282,37 @@ impl Doc {
     }
 }
 
+impl Drop for Doc {
+    fn drop(&mut self) {
+        if matches!(
+            self,
+            Self::Empty | Self::Text(_) | Self::Line | Self::HardLine | Self::Break { .. }
+        ) {
+            return;
+        }
+        let mut stack = Vec::new();
+        push_doc_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            push_doc_children(&mut node, &mut stack);
+        }
+    }
+}
+
+fn push_doc_children(doc: &mut Doc, stack: &mut Vec<Doc>) {
+    match doc {
+        Doc::Concat(parts) => stack.extend(mem::take(parts)),
+        Doc::Nest(_, inner)
+        | Doc::NestIfBroken(_, inner)
+        | Doc::Align(inner)
+        | Doc::Group(inner)
+        | Doc::NextBreakFits(inner)
+        | Doc::DisableNextBreakFits(inner) => {
+            stack.push(mem::replace(inner.as_mut(), Doc::Empty));
+        }
+        Doc::Empty | Doc::Text(_) | Doc::Line | Doc::HardLine | Doc::Break { .. } => {}
+    }
+}
+
 /// Validates that `value` can be rendered cleanly under `mode`.
 ///
 /// # Errors
@@ -281,7 +322,9 @@ impl Doc {
 /// (under [`RenderMode::StrictFlick`]) an integer outside `i64::MIN..=u64::MAX`.
 pub fn validate_renderable(value: &Value, mode: RenderMode) -> Result<(), RenderError> {
     match value {
-        Value::Unit | Value::Bool(_) | Value::BigInt(_) | Value::String(_) => Ok(()),
+        Value::Unit | Value::Bool(_) | Value::BigInt(_) | Value::Char(_) | Value::String(_) => {
+            Ok(())
+        }
         Value::Int(n) => {
             if mode == RenderMode::StrictFlick
                 && !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(n)
@@ -379,19 +422,11 @@ pub fn validate_spanned_renderable(
             Ok(())
         }
         SpannedValueKind::Float { value, suffix, raw } => {
-            if !value.is_finite() {
-                return Err(RenderError::NonFiniteFloat);
-            }
-            if let Some(suf) = *suffix
-                && !suf.is_fractional()
-            {
-                return Err(RenderError::InvalidNumberSuffix {
-                    value: value.to_string(),
-                    suffix: suf,
-                });
-            }
+            validate_spanned_float(*value, *suffix, raw.as_deref())
+        }
+        SpannedValueKind::Char { value, raw } => {
             if let Some(raw_str) = raw {
-                validate_raw_float(raw_str, *value, *suffix)?;
+                validate_raw_char(raw_str, *value)?;
             }
             Ok(())
         }
@@ -417,7 +452,10 @@ pub fn validate_spanned_renderable(
             Ok(())
         }
         SpannedValueKind::Record(fields) => {
+            #[cfg(feature = "std")]
             let mut seen = HashSet::with_capacity(fields.len());
+            #[cfg(not(feature = "std"))]
+            let mut seen = BTreeSet::new();
             for field in fields {
                 let key = field.name.get_ref();
                 if !is_valid_record_field(key) {
@@ -507,25 +545,78 @@ pub fn try_pretty_text(
 }
 
 /// Renders an FLN [`Value`] prefixed by `//` header comment lines.
+///
+/// Embedded line breaks (`\n` / `\r\n`) inside an entry of `header_lines` are
+/// split so every header line is emitted as a valid `//` comment.
 pub fn pretty_with_header(value: &Value, header_lines: &[&str], options: LayoutOptions) -> String {
+    render_doc_with_header(pretty_value(value), header_lines, options)
+}
+
+/// Fallibly validates and renders an FLN [`Value`] prefixed by `//` header comment lines.
+///
+/// # Errors
+///
+/// Returns [`RenderError`] if `value` violates `mode`.
+pub fn try_pretty_with_header(
+    value: &Value,
+    header_lines: &[&str],
+    options: LayoutOptions,
+    mode: RenderMode,
+) -> Result<String, RenderError> {
+    validate_renderable(value, mode)?;
+    Ok(pretty_with_header(value, header_lines, options))
+}
+
+/// Renders a [`SpannedValue`] prefixed by `//` header comment lines while
+/// preserving source record field order, literal styles, and numeric suffixes.
+pub fn pretty_spanned_with_header(
+    value: &SpannedValue,
+    header_lines: &[&str],
+    options: LayoutOptions,
+) -> String {
+    render_doc_with_header(pretty_spanned_value(value), header_lines, options)
+}
+
+/// Fallibly validates and renders a [`SpannedValue`] prefixed by `//` header comment lines.
+///
+/// # Errors
+///
+/// Returns [`RenderError`] if `value` violates `mode`.
+pub fn try_pretty_spanned_with_header(
+    value: &SpannedValue,
+    header_lines: &[&str],
+    options: LayoutOptions,
+    mode: RenderMode,
+) -> Result<String, RenderError> {
+    validate_spanned_renderable(value, mode)?;
+    Ok(pretty_spanned_with_header(value, header_lines, options))
+}
+
+fn render_doc_with_header(body: Doc, header_lines: &[&str], options: LayoutOptions) -> String {
     if header_lines.is_empty() {
-        return pretty_text_with_options(value, options);
+        return body.render(options);
     }
     let mut parts = Vec::with_capacity(header_lines.len() * 2 + 1);
-    for line in header_lines {
-        if line.is_empty() {
-            parts.push(Doc::text("//"));
-        } else {
-            parts.push(Doc::text(format!("// {line}")));
+    for entry in header_lines {
+        for raw_line in entry.split('\n') {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                parts.push(Doc::text("//"));
+            } else {
+                parts.push(Doc::text(format!("// {line}")));
+            }
+            parts.push(Doc::hard_line());
         }
-        parts.push(Doc::hard_line());
     }
-    parts.push(pretty_value(value));
+    parts.push(body);
     Doc::concat(parts).render(options)
 }
 
-/// Renders a [`SpannedValue`] onto a single line while preserving source record field order
-/// and explicit numeric suffixes.
+/// Renders a [`SpannedValue`] with unbounded line width while preserving source
+/// record field order, literal styles, and explicit numeric suffixes.
+///
+/// Multi-line string literals (`"""..."""` and multi-line raw strings) retain
+/// their line breaks so the rendered output remains valid FLN.
 pub fn render_spanned_text(value: &SpannedValue) -> String {
     pretty_spanned_text_with_options(
         value,
@@ -583,6 +674,7 @@ pub fn pretty_value(value: &Value) -> Doc {
         Value::Int(int) => Doc::text(int.to_string()),
         Value::BigInt(big) => Doc::text(format!("{big}n")),
         Value::Float(float) => Doc::text(float.to_string()),
+        Value::Char(ch) => Doc::text(format!("'{}'", escape_char(*ch))),
         Value::String(text) => Doc::text(format!("\"{}\"", escape_string(text))),
         Value::List(items) => {
             if items.is_empty() {
@@ -615,6 +707,7 @@ pub fn pretty_spanned_value(value: &SpannedValue) -> Doc {
         | SpannedValueKind::Int { .. }
         | SpannedValueKind::BigInt { .. }
         | SpannedValueKind::Float { .. }
+        | SpannedValueKind::Char { .. }
         | SpannedValueKind::String { .. } => spanned_leaf_doc(&value.kind),
         SpannedValueKind::List(items) => {
             if items.is_empty() {
@@ -760,6 +853,13 @@ pub(crate) fn spanned_leaf_doc(kind: &SpannedValueKind) -> Doc {
                 Doc::text(format!("{value}{}", suf.as_str()))
             } else {
                 Doc::text(value.to_string())
+            }
+        }
+        SpannedValueKind::Char { value, raw } => {
+            if let Some(raw_str) = raw {
+                Doc::text(raw_str.clone())
+            } else {
+                Doc::text(format!("'{}'", escape_char(*value)))
             }
         }
         SpannedValueKind::String { value, style, raw } => {
@@ -953,7 +1053,7 @@ fn escape_multiline_line(line: &str) -> String {
                 }
             }
             c if c.is_control() => {
-                use std::fmt::Write as _;
+                use core::fmt::Write as _;
                 let _ = write!(out, "\\u{{{:X}}}", c as u32);
             }
             c => out.push(c),
@@ -1025,6 +1125,39 @@ fn validate_raw_bigint(raw: &str, expected: &BigInt) -> Result<(), RenderError> 
     Ok(())
 }
 
+fn validate_spanned_float(
+    value: Float,
+    suffix: Option<NumSuffix>,
+    raw: Option<&str>,
+) -> Result<(), RenderError> {
+    if !value.is_finite() {
+        return Err(RenderError::NonFiniteFloat);
+    }
+    if let Some(suf) = suffix {
+        if !suf.is_fractional() {
+            return Err(RenderError::InvalidNumberSuffix {
+                value: value.to_string(),
+                suffix: suf,
+            });
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "explicit exactness check for f32 suffix representability"
+        )]
+        let narrow = value.into_inner() as f32;
+        if !narrow.is_finite() || Float::new(f64::from(narrow)) != value {
+            return Err(RenderError::InvalidNumberSuffix {
+                value: value.to_string(),
+                suffix: suf,
+            });
+        }
+    }
+    if let Some(raw_str) = raw {
+        validate_raw_float(raw_str, value, suffix)?;
+    }
+    Ok(())
+}
+
 fn validate_raw_float(
     raw: &str,
     expected: Float,
@@ -1055,6 +1188,13 @@ fn validate_raw_float(
     };
     let signed = Float::new(if negative { -num } else { num });
     if signed != expected {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_raw_char(raw: &str, expected: char) -> Result<(), RenderError> {
+    if scan_char(raw, 0) != Some(Ok(raw.len())) || decode_char(raw) != Some(expected) {
         return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
     }
     Ok(())
@@ -1122,6 +1262,7 @@ fn needs_parens_as_arg(value: &Value) -> bool {
         Value::Constructor(con) => !con.args.is_empty(),
         Value::Unit
         | Value::Bool(_)
+        | Value::Char(_)
         | Value::String(_)
         | Value::Tuple(_)
         | Value::List(_)
@@ -1144,6 +1285,7 @@ pub(crate) fn needs_parens_as_spanned_arg(value: &SpannedValue) -> bool {
         SpannedValueKind::Constructor(con) => !con.args.is_empty(),
         SpannedValueKind::Unit
         | SpannedValueKind::Bool(_)
+        | SpannedValueKind::Char { .. }
         | SpannedValueKind::String { .. }
         | SpannedValueKind::Tuple(_)
         | SpannedValueKind::List(_)
@@ -1246,11 +1388,7 @@ fn write_newline(
 fn layout_pretty(doc: &Doc, options: LayoutOptions, out: &mut impl fmt::Write) -> fmt::Result {
     let mut col = 0_usize;
     let mut indent_pending = 0_usize;
-    let initial_mode = match options.page_width {
-        PageWidth::Unbounded => Mode::Fitted,
-        PageWidth::AvailablePerLine { .. } => Mode::Break,
-    };
-    let mut stack: Vec<(usize, Mode, &Doc)> = vec![(0, initial_mode, doc)];
+    let mut stack: Vec<(usize, Mode, &Doc)> = vec![(0, Mode::Break, doc)];
 
     while let Some((indent, mode, node)) = stack.pop() {
         match node {
@@ -1292,7 +1430,14 @@ fn layout_pretty(doc: &Doc, options: LayoutOptions, out: &mut impl fmt::Write) -
             }
             Doc::Group(inner) => {
                 let chosen = match (mode, options.page_width) {
-                    (Mode::Fitted, _) | (_, PageWidth::Unbounded) => Mode::Fitted,
+                    (Mode::Fitted, _) => Mode::Fitted,
+                    (Mode::Flat | Mode::Break, PageWidth::Unbounded) => {
+                        match fits(isize::MAX, col, &stack, (indent, FitMode::Flat, inner)) {
+                            Fit::No => Mode::Break,
+                            Fit::UpToBreak => Mode::Flat,
+                            Fit::Whole => Mode::Fitted,
+                        }
+                    }
                     (
                         Mode::Flat | Mode::Break,
                         PageWidth::AvailablePerLine {
@@ -1321,9 +1466,9 @@ fn available_width(line_width: usize, ribbon_fraction: f64, col: usize, indent: 
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "line_width is a screen column count where f64 rounding is exact"
+        reason = "line_width is a screen column count and scaled >= 0.0, so +0.5 rounds to nearest"
     )]
-    let ribbon_width = (line_width as f64 * ribbon_fraction.clamp(0.0, 1.0)).round() as usize;
+    let ribbon_width = (line_width as f64 * ribbon_fraction.clamp(0.0, 1.0) + 0.5) as usize;
     let columns_left = line_width.saturating_sub(col);
     let current_ribbon = col.saturating_sub(indent);
     let ribbon_left = ribbon_width.saturating_sub(current_ribbon);

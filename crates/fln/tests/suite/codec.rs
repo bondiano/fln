@@ -1,13 +1,19 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::convert::Infallible;
+use std::marker::PhantomData;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::{NonZeroI64, NonZeroU32};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use fln::{
-    BigInt, DecodeResult, Error, Errors, FromFln, LayoutOptions, PathSegment, RecordDecoder,
-    RenderError, RenderMode, ToFln, Value, alt, arg_get, decode_text, decode_text_all,
-    encode_pretty, encode_text, field_get, field_get_opt, from_fln, from_fln_all, list_get,
-    mk_record, parse_text, try_encode_pretty, try_encode_text, tuple_get, with_bool,
-    with_constructor, with_float, with_int, with_list, with_qualified_constructor, with_record,
-    with_string, with_tuple,
+    BigInt, DecodeResult, Error, Errors, Float, FromFln, LayoutOptions, PathSegment, RecordDecoder,
+    RenderError, RenderMode, Span, Spanned, SpannedValue, ToFln, Value, alt, arg_get, decode_text,
+    decode_text_all, encode_pretty, encode_text, field_get, field_get_opt, from_fln, from_fln_all,
+    list_get, mk_record, parse_spanned, parse_text, try_encode_pretty, try_encode_text, tuple_get,
+    with_bool, with_constructor, with_float, with_int, with_list, with_qualified_constructor,
+    with_record, with_string, with_tuple,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -349,4 +355,172 @@ fn unspanned_error_paths_and_multi_error_collection() {
     let _a: u32 = dec.field("a").expect("a");
     let unknown = dec.finish_all(Vec::new()).expect_err("2 unknown");
     assert_eq!(unknown.len(), 2);
+}
+
+#[test]
+fn inner_error_preservation_char_f32_overflow_and_std_types() {
+    // Inner errors in Result / Option / Set / Map are preserved instead of being overwritten by
+    // surface constructor mismatch errors.
+    let res_err = decode_text::<Result<u32, String>>("r", r#"Ok "bad""#).expect_err("bad Ok");
+    assert!(
+        res_err.to_string().contains("Unexpected string"),
+        "inner error was clobbered: {res_err}"
+    );
+    let err_branch = decode_text::<Result<u32, u32>>("r", r#"Err "bad""#).expect_err("bad Err");
+    assert!(
+        err_branch.to_string().contains("Unexpected string"),
+        "inner Err error was clobbered: {err_branch}"
+    );
+    let none_arg = decode_text::<Option<u32>>("o", "None 42").expect_err("None with arg");
+    assert!(
+        none_arg.to_string().contains("no arguments"),
+        "None arity error clobbered: {none_arg}"
+    );
+    let some_bad = decode_text::<Option<u32>>("o", r#"Some "bad""#).expect_err("bad Some");
+    assert!(
+        some_bad.to_string().contains("Unexpected string"),
+        "Some inner error clobbered: {some_bad}"
+    );
+    let set_bad = decode_text::<BTreeSet<u32>>("s", r#"Set ["bad"]"#).expect_err("bad Set");
+    assert!(
+        set_bad.to_string().contains("Unexpected string"),
+        "Set inner error clobbered: {set_bad}"
+    );
+    let map_bad =
+        decode_text::<BTreeMap<u32, u32>>("m", r#"Map [(1, "bad")]"#).expect_err("bad Map");
+    assert!(
+        map_bad.to_string().contains("Unexpected string"),
+        "Map inner error clobbered: {map_bad}"
+    );
+
+    #[cfg(feature = "uuid")]
+    {
+        let uuid_err =
+            decode_text::<uuid::Uuid>("u", r#"Uuid "not-a-uuid""#).expect_err("bad Uuid");
+        assert!(
+            !uuid_err.to_string().contains("unexpected constructor"),
+            "Uuid error clobbered: {uuid_err}"
+        );
+    }
+
+    #[cfg(feature = "chrono")]
+    {
+        let dt_err = decode_text::<chrono::DateTime<chrono::Utc>>("dt", r#"Instant "not-a-date""#)
+            .expect_err("bad Instant");
+        assert!(
+            !dt_err.to_string().contains("unexpected constructor"),
+            "Instant error clobbered: {dt_err}"
+        );
+    }
+
+    // `char` encodes as Flick char literal `'a'`, decodes both `'a'` and legacy `"a"`.
+    assert_eq!(encode_text(&'a'), "'a'");
+    assert_eq!(decode_text::<char>("c", "'a'"), Ok('a'));
+    assert_eq!(decode_text::<char>("c_legacy", r#""a""#), Ok('a'));
+    assert!(decode_text::<char>("c_multi", r#""ab""#).is_err());
+
+    // `f32` rejects overflow instead of saturating to infinity.
+    assert!(decode_text::<f32>("ovf", "1e308").is_err());
+    assert!(decode_text::<f32>("neg_ovf", "-1e308").is_err());
+    assert_eq!(decode_text::<f32>("ok_f32", "1.5"), Ok(1.5_f32));
+}
+
+#[test]
+fn std_and_ast_type_codecs_parity() {
+    assert_eq!(
+        decode_text::<Box<u32>>("box", &encode_text(&Box::new(42_u32))),
+        Ok(Box::new(42_u32))
+    );
+    assert_eq!(
+        decode_text::<[u16; 3]>("arr", &encode_text(&[1_u16, 2, 3])),
+        Ok([1, 2, 3])
+    );
+    assert!(decode_text::<[u16; 2]>("arr_len", "[1, 2, 3]").is_err());
+
+    let cow_s: Cow<'_, str> = Cow::Borrowed("hello");
+    assert_eq!(
+        decode_text::<Cow<'static, str>>("cow_s", &encode_text(&cow_s)),
+        Ok(Cow::Owned("hello".to_owned()))
+    );
+    let cow_slice: Cow<'_, [u8]> = Cow::Borrowed(&[1, 2, 3]);
+    assert_eq!(
+        decode_text::<Cow<'static, [u8]>>("cow_b", &encode_text(&cow_slice)),
+        Ok(Cow::Owned(vec![1, 2, 3]))
+    );
+
+    let arc_val = Arc::new(99_i32);
+    assert_eq!(
+        decode_text::<Arc<i32>>("arc", &encode_text(&arc_val)),
+        Ok(arc_val)
+    );
+    let rc_val = Rc::new("rc".to_owned());
+    assert_eq!(
+        decode_text::<Rc<String>>("rc", &encode_text(&rc_val)),
+        Ok(rc_val)
+    );
+    let arc_str: Arc<str> = Arc::from("shared");
+    assert_eq!(
+        decode_text::<Arc<str>>("as", &encode_text(&arc_str)),
+        Ok(arc_str)
+    );
+    let rc_str: Rc<str> = Rc::from("local");
+    assert_eq!(
+        decode_text::<Rc<str>>("rs", &encode_text(&rc_str)),
+        Ok(rc_str)
+    );
+    let box_slice: Box<[u8]> = vec![4, 5].into_boxed_slice();
+    assert_eq!(
+        decode_text::<Box<[u8]>>("bs", &encode_text(&box_slice)),
+        Ok(box_slice)
+    );
+
+    let deque = VecDeque::from([10_i32, 20, 30]);
+    assert_eq!(
+        decode_text::<VecDeque<i32>>("dq", &encode_text(&deque)),
+        Ok(deque)
+    );
+
+    let nz_u = NonZeroU32::new(7).expect("non-zero");
+    assert_eq!(
+        decode_text::<NonZeroU32>("nzu", &encode_text(&nz_u)),
+        Ok(nz_u)
+    );
+    assert!(decode_text::<NonZeroU32>("nzu0", "0").is_err());
+    let nz_i = NonZeroI64::new(-5).expect("non-zero");
+    assert_eq!(
+        decode_text::<NonZeroI64>("nzi", &encode_text(&nz_i)),
+        Ok(nz_i)
+    );
+    assert!(decode_text::<NonZeroI64>("nzi0", "0").is_err());
+
+    let v4 = Ipv4Addr::LOCALHOST;
+    assert_eq!(decode_text::<Ipv4Addr>("v4", &encode_text(&v4)), Ok(v4));
+    let v6 = Ipv6Addr::LOCALHOST;
+    assert_eq!(decode_text::<Ipv6Addr>("v6", &encode_text(&v6)), Ok(v6));
+    let ip = IpAddr::V4(v4);
+    assert_eq!(decode_text::<IpAddr>("ip", &encode_text(&ip)), Ok(ip));
+    let sock = SocketAddr::new(ip, 8080);
+    assert_eq!(
+        decode_text::<SocketAddr>("sock", &encode_text(&sock)),
+        Ok(sock)
+    );
+
+    let ph: PhantomData<u32> = PhantomData;
+    assert_eq!(
+        decode_text::<PhantomData<u32>>("ph", &encode_text(&ph)),
+        Ok(ph)
+    );
+
+    let fl = Float::new(2.25);
+    assert_eq!(decode_text::<Float>("fl", &encode_text(&fl)), Ok(fl));
+    let sp = Span::new(3, 9);
+    assert_eq!(decode_text::<Span>("sp", &encode_text(&sp)), Ok(sp));
+
+    let spanned_val: SpannedValue = parse_spanned("sv", "{ a = 1 }").expect("parses");
+    assert_eq!(
+        spanned_val.to_fln(),
+        parse_text("v", "{ a = 1 }").expect("v")
+    );
+    let spanned_num = Spanned::new(42_i32, Span::new(0, 2));
+    assert_eq!(spanned_num.to_fln(), Value::Int(42));
 }

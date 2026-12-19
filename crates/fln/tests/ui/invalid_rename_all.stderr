@@ -1,0 +1,5 @@
+error: unsupported `rename_all` rule `kebab-case`; expected `snake_case`, `camelCase`, or `PascalCase`
+ --> tests/ui/invalid_rename_all.rs:2:20
+  |
+2 | #[fln(rename_all = "kebab-case")]
+  |                    ^^^^^^^^^^^^

@@ -5,7 +5,8 @@
 //! close with `'` and therefore return `None` from [`char_literal_end`],
 //! [`scan_char_recover`], and [`scan_char`].
 
-use std::fmt;
+use alloc::string::String;
+use core::fmt;
 
 use crate::strings::{EscapeHexCase, StringError, StringErrorKind, hex_nibble};
 
@@ -28,7 +29,7 @@ pub fn char_literal_end(src: &str, start: usize) -> Option<usize> {
         '\\' => match chars.next()? {
             (i, 'u') if rest[i + 1..].starts_with('{') => {
                 let close = rest[i + 1..].find('}')?;
-                if rest[i + 1..i + 1 + close].contains(['\n', '\r']) {
+                if rest[i + 1..i + 1 + close].contains(['\n', '\r', '\'']) {
                     return None;
                 }
                 i + 1 + close + 1
@@ -228,6 +229,9 @@ pub fn escape_char(ch: char) -> String {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::vec::Vec;
+
     use super::*;
 
     #[test]
@@ -249,6 +253,8 @@ mod tests {
         assert_eq!(char_literal_end("'\\\r'", 0), None);
         assert_eq!(char_literal_end("'\\u{61\n}'", 0), None);
         assert_eq!(char_literal_end("'\\u{61\r\n}'", 0), None);
+        assert_eq!(char_literal_end(r"'\u{61' + '}'", 0), None);
+        assert_eq!(char_literal_end(r"'\u{61'; let b = '}'", 0), None);
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Ordered floating-point wrapper for FLN values.
 
-use std::cmp::Ordering;
-use std::error::Error;
-use std::fmt;
-use std::hash::{Hash, Hasher};
+use alloc::format;
+use core::cmp::Ordering;
+use core::error::Error;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::ops::Neg;
 
 /// Error returned by [`Float::try_new`] when given `NaN`, `+inf`, or `-inf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +97,26 @@ impl Float {
 
     fn canonical_bits(self) -> u64 {
         self.canonical_f64().to_bits()
+    }
+}
+
+impl Default for Float {
+    fn default() -> Self {
+        Self(0.0)
+    }
+}
+
+impl Neg for Float {
+    type Output = Self;
+
+    fn neg(self) -> Self::Output {
+        Self(-self.0)
+    }
+}
+
+impl From<f32> for Float {
+    fn from(value: f32) -> Self {
+        Self(f64::from(value))
     }
 }
 

@@ -1,0 +1,5 @@
+error: `schema-version` is not a valid Flick record field label
+ --> tests/ui/invalid_field_label.rs:3:20
+  |
+3 |     #[fln(rename = "schema-version")]
+  |                    ^^^^^^^^^^^^^^^^

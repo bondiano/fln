@@ -42,4 +42,25 @@ fn from_fln_macro_decodes_explicit_and_inferred() {
     let inferred: (bool, Option<i64>) = from_fln!("(true, Some 42)").expect("decodes");
     assert_eq!(explicit, (true, Some(42)));
     assert_eq!(explicit, inferred);
+
+    // Trailing comma is accepted in `from_fln!`.
+    let trailing = from_fln!(i32, "42",).expect("decodes");
+    assert_eq!(trailing, 42);
+}
+
+#[test]
+fn qq_char_trailing_comments_and_multiline_record() {
+    let ch = fln!(r"'\n'");
+    assert_eq!(ch, Value::Char('\n'));
+
+    // Trailing `//` comments inside body macros must not swallow the closing delimiter.
+    let list = fln_list!("1, 2 // trailing comment");
+    assert_eq!(render_text(&list), "[1, 2]");
+
+    let tuple = fln_tuple!("true, 'a' // trailing comment");
+    assert_eq!(render_text(&tuple), "(true, 'a')");
+
+    // Multi-line `fln_record!` without a leading newline must preserve offside alignment.
+    let rec = fln_record!("a = 1\nb = 2 // trailing comment");
+    assert_eq!(render_text(&rec), "{ a = 1; b = 2 }");
 }

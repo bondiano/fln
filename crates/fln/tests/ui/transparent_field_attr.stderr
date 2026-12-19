@@ -1,0 +1,5 @@
+error: `#[fln(transparent)]` active field cannot use `flatten`, `rename`, `alias`, `default`, or `skip_if`
+ --> tests/ui/transparent_field_attr.rs:5:5
+  |
+5 |     inner: i32,
+  |     ^^^^^

@@ -1,0 +1,5 @@
+error: `#[fln(module = "...")]` on a named struct requires `#[fln(constructor = "...")]`
+ --> tests/ui/module_without_constructor.rs:2:16
+  |
+2 | #[fln(module = "App")]
+  |                ^^^^^

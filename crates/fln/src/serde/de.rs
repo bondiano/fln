@@ -64,6 +64,7 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
             Value::Int(n) => visit_i128(*n, visitor),
             Value::BigInt(big) => visit_bigint(big, visitor),
             Value::Float(f) => visitor.visit_f64(f.into_inner()),
+            Value::Char(c) => visitor.visit_char(*c),
             Value::String(s) => visitor.visit_borrowed_str(s),
             Value::Tuple(items) | Value::List(items) => {
                 visitor.visit_seq(ValueSeqAccess::new(items))
@@ -123,11 +124,17 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self.value {
             Value::Float(f) => {
+                let raw = f.into_inner();
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "f64 to f32 narrowing follows standard serde float decoding"
+                    reason = "explicit overflow check guarantees finite f32"
                 )]
-                let narrow = f.into_inner() as f32;
+                let narrow = raw as f32;
+                if !narrow.is_finite() {
+                    return Err(SerdeError::new(format!(
+                        "float {raw} out of range for `f32`"
+                    )));
+                }
                 visitor.visit_f32(narrow)
             }
             _ => Err(self.unexpected("f32")),
@@ -143,12 +150,13 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self.value {
+            Value::Char(ch) => visitor.visit_char(*ch),
             Value::String(s) => {
                 let mut chars = s.chars();
                 match (chars.next(), chars.next()) {
                     (Some(ch), None) => visitor.visit_char(ch),
                     _ => Err(SerdeError::new(format!(
-                        "expected single-character string, got {s:?}"
+                        "expected single character, got {s:?}"
                     ))),
                 }
             }
@@ -254,6 +262,9 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
         match self.value {
             Value::Unit if len == 0 => visitor.visit_seq(ValueSeqAccess::new(&[])),
             Value::Tuple(items) | Value::List(items) => {
+                if items.len() != len {
+                    return Err(de::Error::invalid_length(items.len(), &visitor));
+                }
                 visitor.visit_seq(ValueSeqAccess::new(items))
             }
             _ => Err(self.unexpected("tuple")),
@@ -313,12 +324,13 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         _name: &'static str,
-        _variants: &'static [&'static str],
+        variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         match self.value {
             Value::Constructor(con) => {
-                if let Some(pairs) = extract_map_pairs(con)
+                if !variants.contains(&"Map")
+                    && let Some(pairs) = extract_map_pairs(con)
                     && let [Value::Tuple(pair)] = pairs
                     && let [Value::String(key), val] = pair.as_slice()
                 {
@@ -407,6 +419,12 @@ fn deserialize_con_any<'de, V: Visitor<'de>>(
     }
     if let Some(pairs) = extract_map_pairs(con) {
         return visitor.visit_map(PairListMapAccess::new(pairs));
+    }
+    if con.path.is_empty()
+        && con.name == "Set"
+        && let [Value::List(items)] = con.args.as_slice()
+    {
+        return visitor.visit_seq(ValueSeqAccess::new(items));
     }
     let full = con.full_name();
     match con.args.as_slice() {

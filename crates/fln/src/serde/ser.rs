@@ -1,6 +1,7 @@
 //! `serde::Serializer` implementation producing FLN [`Value`]s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 
 use fln_ast::{BIGINT_NEWTYPE, BigInt, Float, Value};
 use fln_literals::{is_valid_con, is_valid_module_name, is_valid_record_field};
@@ -87,7 +88,7 @@ impl ser::Serializer for Serializer {
     }
 
     fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
-        Ok(Value::String(v.to_string()))
+        Ok(Value::Char(v))
     }
 
     fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
@@ -137,13 +138,14 @@ impl ser::Serializer for Serializer {
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
         if name == BIGINT_NEWTYPE {
-            return match value.serialize(self)? {
-                Value::String(text) => BigInt::parse(&text)
+            let encoded = value.serialize(self)?;
+            let kind = encoded.kind_name();
+            return match encoded.into_string() {
+                Some(text) => BigInt::parse(&text)
                     .map(Value::BigInt)
                     .map_err(|e| SerdeError::new(e.to_string())),
-                other => Err(SerdeError::new(format!(
-                    "expected decimal string for BigInt, got {}",
-                    other.kind_name()
+                None => Err(SerdeError::new(format!(
+                    "expected decimal string for BigInt, got {kind}"
                 ))),
             };
         }
@@ -237,7 +239,9 @@ impl SerializeSeq for SeqSerializer {
     type Error = SerdeError;
 
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.items.push(value.serialize(Serializer)?);
+        let idx = self.items.len();
+        self.items
+            .push(value.serialize(Serializer).map_err(|e| e.in_index(idx))?);
         Ok(())
     }
 
@@ -256,7 +260,9 @@ impl SerializeTuple for TupleSerializer {
     type Error = SerdeError;
 
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.items.push(value.serialize(Serializer)?);
+        let idx = self.items.len();
+        self.items
+            .push(value.serialize(Serializer).map_err(|e| e.in_index(idx))?);
         Ok(())
     }
 
@@ -274,7 +280,9 @@ impl SerializeTupleStruct for TupleSerializer {
     type Error = SerdeError;
 
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.items.push(value.serialize(Serializer)?);
+        let idx = self.items.len();
+        self.items
+            .push(value.serialize(Serializer).map_err(|e| e.in_index(idx))?);
         Ok(())
     }
 
@@ -298,7 +306,11 @@ impl SerializeTupleVariant for TupleVariantSerializer {
     type Error = SerdeError;
 
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.items.push(value.serialize(Serializer)?);
+        let idx = self.items.len();
+        let val = value
+            .serialize(Serializer)
+            .map_err(|e| e.in_arg(idx).in_constructor(self.variant))?;
+        self.items.push(val);
         Ok(())
     }
 
@@ -318,7 +330,8 @@ impl SerializeMap for MapSerializer {
     type Error = SerdeError;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Self::Error> {
-        self.next_key = Some(key.serialize(Serializer)?);
+        let idx = self.entries.len();
+        self.next_key = Some(key.serialize(Serializer).map_err(|e| e.in_index(idx))?);
         Ok(())
     }
 
@@ -327,7 +340,15 @@ impl SerializeMap for MapSerializer {
             .next_key
             .take()
             .ok_or_else(|| SerdeError::new("serialize_value called before serialize_key"))?;
-        self.entries.push((key, value.serialize(Serializer)?));
+        let idx = self.entries.len();
+        let val = value.serialize(Serializer).map_err(|e| {
+            if let Some(field) = key.as_str() {
+                e.in_field(field)
+            } else {
+                e.in_index(idx)
+            }
+        })?;
+        self.entries.push((key, val));
         Ok(())
     }
 
@@ -350,7 +371,8 @@ impl SerializeStruct for StructSerializer {
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
-        insert_record_field(&mut self.fields, key, value.serialize(Serializer)?)
+        let val = value.serialize(Serializer).map_err(|e| e.in_field(key))?;
+        insert_record_field(&mut self.fields, key, val)
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
@@ -373,7 +395,10 @@ impl SerializeStructVariant for StructVariantSerializer {
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
-        insert_record_field(&mut self.fields, key, value.serialize(Serializer)?)
+        let val = value
+            .serialize(Serializer)
+            .map_err(|e| e.in_field(key).in_constructor(self.variant))?;
+        insert_record_field(&mut self.fields, key, val).map_err(|e| e.in_constructor(self.variant))
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
@@ -437,32 +462,33 @@ fn wrap_variant_payload(variant: &'static str, args: Vec<Value>) -> Value {
 }
 
 fn entries_to_record_or_map(entries: Vec<(Value, Value)>) -> Value {
-    let mut record = BTreeMap::new();
     let mut all_valid_record_keys = true;
-    for (k, _) in &entries {
-        match k {
-            Value::String(s) if is_valid_record_field(s) && !record.contains_key(s) => {
-                record.insert(s.clone(), Value::Unit);
-            }
-            _ => {
-                all_valid_record_keys = false;
-                break;
+    {
+        let mut seen = BTreeSet::new();
+        for (k, _) in &entries {
+            match k {
+                Value::String(s) if is_valid_record_field(s) && seen.insert(s.as_str()) => {}
+                _ => {
+                    all_valid_record_keys = false;
+                    break;
+                }
             }
         }
     }
     if all_valid_record_keys {
-        record.clear();
-        for (k, v) in entries {
-            if let Value::String(s) = k {
-                record.insert(s, v);
+        let mut record = BTreeMap::new();
+        for (mut k, v) in entries {
+            if let Value::String(ref mut s) = k {
+                record.insert(mem::take(s), v);
             }
         }
         Value::Record(record)
     } else {
-        let pairs = entries
+        let mut pairs: Vec<Value> = entries
             .into_iter()
             .map(|(k, v)| Value::Tuple(vec![k, v]))
             .collect();
+        pairs.sort();
         Value::constructor("Map", [Value::List(pairs)])
     }
 }

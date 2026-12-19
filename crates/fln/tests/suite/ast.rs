@@ -3,15 +3,17 @@ use std::fmt::Write as _;
 
 use fln::literals::{CommentKind, NumSuffix, is_valid_con, is_valid_record_field};
 use fln::{
-    BigInt, Doc, FLICK_LINE_WIDTH, Float, LayoutOptions, PageWidth, ParseLimits, Parser,
-    RenderError, RenderMode, Span, Spanned, SpannedField, SpannedValue, SpannedValueKind, Value,
-    collect_comments, contains_comments, decode_spanned_with_limits, decode_text_with_limits,
-    format_text, format_text_with_limits, format_text_with_options, mk_list, mk_record, mk_tuple,
-    parse_spanned, parse_spanned_recover, parse_spanned_recover_with_limits,
-    parse_spanned_with_limits, parse_text, parse_text_with_limits, pretty_spanned_text,
-    pretty_spanned_text_with_options, pretty_text, pretty_text_with_options, pretty_with_header,
-    render_spanned_text, render_text, try_pretty_spanned_text, try_pretty_text,
-    try_render_spanned_text, try_render_text,
+    BigInt, Doc, FLICK_LINE_WIDTH, Float, LayoutOptions, LineCol, LineIndex, PageWidth,
+    ParseLimits, Parser, RenderError, RenderMode, Span, Spanned, SpannedField, SpannedValue,
+    SpannedValueKind, Value, collect_comments, contains_comments, decode_spanned_with_limits,
+    decode_text_with_limits, format_text, format_text_with_limits, format_text_with_options,
+    mk_list, mk_record, mk_tuple, parse_spanned, parse_spanned_recover,
+    parse_spanned_recover_with_limits, parse_spanned_with_limits, parse_text,
+    parse_text_with_limits, pretty_spanned_text, pretty_spanned_text_with_options,
+    pretty_spanned_with_header, pretty_text, pretty_text_with_options, pretty_with_header,
+    render_spanned_text, render_text, try_pretty_spanned_text, try_pretty_spanned_with_header,
+    try_pretty_text, try_pretty_with_header, try_render_spanned_text, try_render_text,
+    validate_spanned_renderable,
 };
 use proptest::prelude::*;
 
@@ -92,6 +94,7 @@ fn gen_atomic_value() -> impl Strategy<Value = Value> {
     prop_oneof![
         Just(Value::Unit),
         any::<bool>().prop_map(Value::Bool),
+        any::<char>().prop_map(Value::Char),
         any::<i128>().prop_map(Value::Int),
         gen_bigint(),
         gen_finite_float(),
@@ -794,7 +797,7 @@ fn parse_spanned_recover_collects_multiple_errors_and_partial_tree() {
         out.errors
     );
     let partial = out.value.expect("partial record recovered");
-    let SpannedValueKind::Record(fields) = partial.kind else {
+    let SpannedValueKind::Record(ref fields) = partial.kind else {
         panic!("expected partial record");
     };
     let names: Vec<&str> = fields.iter().map(|f| f.name.get_ref().as_str()).collect();
@@ -1240,6 +1243,9 @@ proptest! {
         for opts in [
             LayoutOptions::default(),
             LayoutOptions {
+                page_width: PageWidth::Unbounded,
+            },
+            LayoutOptions {
                 page_width: PageWidth::AvailablePerLine {
                     line_width: 28,
                     ribbon_fraction: 1.0,
@@ -1269,4 +1275,241 @@ proptest! {
             prop_assert_eq!(second, formatted, "not idempotent");
         }
     }
+}
+
+#[test]
+fn lexer_tabs_input_is_linear_in_fail_fast_and_recover() {
+    let tabs = "\t".repeat(200_000);
+
+    // Fail-fast stops on the very first tab without scanning the rest of the input.
+    let err = parse_text("tabs.fln", &tabs).expect_err("tab rejected");
+    assert_eq!(err.span(), Span::new(0, 1));
+    assert_eq!(err.line(), 1);
+    assert_eq!(err.column(), 1);
+
+    // Recovery handles 200 KiB of tabs in linear time with exact line/column tracking.
+    let out = parse_spanned_recover("tabs.fln", &tabs);
+    assert!(!out.errors.is_empty());
+    assert_eq!(out.errors[0].span(), Span::new(0, 1));
+    let last = out.errors.last().expect("at least one error");
+    assert_eq!(last.line(), 1);
+    assert!(last.column() >= 1);
+}
+
+#[test]
+fn format_unbounded_comments_multi_eol_parens_and_char_scanner() {
+    let unbounded = LayoutOptions {
+        page_width: PageWidth::Unbounded,
+    };
+
+    // Constructors and records with comments under `PageWidth::Unbounded` must stay parseable.
+    let con_with_comments =
+        "App.Config (\n  // first arg\n  1\n) {\n  // field comment\n  a = 2\n}\n";
+    let formatted =
+        format_text_with_options("unbounded.fln", con_with_comments, unbounded).expect("formats");
+    assert_eq!(
+        parse_text("reparse", &formatted).expect("reparses"),
+        parse_text("orig", con_with_comments).expect("orig parses"),
+    );
+    assert_eq!(
+        format_text_with_options("idem", &formatted, unbounded).expect("idempotent"),
+        formatted
+    );
+
+    // Multiple trailing comments inside parens must stay on separate lines (never swallowed by `//`).
+    let multi_eol = "(\n  1 // c1\n  // c2\n)\n";
+    let formatted_eol = format_text("multi.fln", multi_eol).expect("formats");
+    assert_eq!(
+        parse_text("reparse", &formatted_eol).expect("reparses"),
+        Value::Int(1)
+    );
+    let comments: Vec<&str> = collect_comments(&formatted_eol)
+        .iter()
+        .map(|c| c.text(&formatted_eol))
+        .collect();
+    assert_eq!(comments, vec!["// c1", "// c2"]);
+
+    let mixed_eol = "(\n  1 // c1\n  /* c2 */\n)\n";
+    let formatted_mixed = format_text("mixed.fln", mixed_eol).expect("formats");
+    let mixed_comments: Vec<&str> = collect_comments(&formatted_mixed)
+        .iter()
+        .map(|c| c.text(&formatted_mixed))
+        .collect();
+    assert_eq!(mixed_comments, vec!["// c1", "/* c2 */"]);
+
+    // `collect_comments` / `contains_comments` skip Flick char literals like `'"'` so quotes inside
+    // `'...'` do not corrupt scanning.
+    let char_src = r#"[ '"', '\'' ] // real comment"#;
+    assert!(contains_comments(char_src));
+    let char_comments: Vec<&str> = collect_comments(char_src)
+        .iter()
+        .map(|c| c.text(char_src))
+        .collect();
+    assert_eq!(char_comments, vec!["// real comment"]);
+
+    let no_comment_char = r#"'"'"#;
+    assert!(!contains_comments(no_comment_char));
+    assert!(collect_comments(no_comment_char).is_empty());
+
+    // Multi-line block comment trailing a multi-line raw string must format idempotently.
+    let raw_blk = "{\n  a = r#\"\n\"# /* multi\n     body */\n}\n";
+    let once = format_text("raw_blk.fln", raw_blk).expect("formats once");
+    let twice = format_text("raw_blk.fln", &once).expect("formats twice");
+    assert_eq!(twice, once);
+}
+
+#[test]
+fn validate_spanned_rejects_f32_overflow_and_multiline_header() {
+    let overflowing_f32 = SpannedValue::new(
+        SpannedValueKind::Float {
+            value: Float::new(1e50),
+            suffix: Some(NumSuffix::Float32),
+            raw: Some("1e50f32".to_owned()),
+        },
+        Span::new(0, 7),
+    );
+    assert!(matches!(
+        validate_spanned_renderable(&overflowing_f32, RenderMode::Fln),
+        Err(RenderError::InvalidNumberSuffix { .. })
+    ));
+    assert!(try_render_spanned_text(&overflowing_f32, RenderMode::Fln).is_err());
+
+    // Subnormal / non-f32-exact f64 values tagged as `f32` must also be rejected so
+    // `validate_spanned_renderable -> try_render_spanned_text -> parse` cannot lose precision.
+    let underflowing_f32 = SpannedValue::new(
+        SpannedValueKind::Float {
+            value: Float::new(-4.619_032_735_845_264e-298),
+            suffix: Some(NumSuffix::Float32),
+            raw: None,
+        },
+        Span::new(0, 0),
+    );
+    assert!(matches!(
+        validate_spanned_renderable(&underflowing_f32, RenderMode::Fln),
+        Err(RenderError::InvalidNumberSuffix { .. })
+    ));
+
+    let val = parse_text("h", "{ a = 1 }").expect("parses");
+    let headered = pretty_with_header(
+        &val,
+        &["line 1\nline 2", "line 3\r\nline 4"],
+        LayoutOptions::default(),
+    );
+    assert!(headered.starts_with("// line 1\n// line 2\n// line 3\n// line 4\n"));
+    assert_eq!(parse_text("h2", &headered).expect("header reparses"), val);
+
+    let spanned = parse_spanned("h", "{ a = 0x10 }").expect("parses");
+    let spanned_hdr =
+        pretty_spanned_with_header(&spanned, &["top\nsecond"], LayoutOptions::default());
+    assert!(spanned_hdr.starts_with("// top\n// second\n"));
+    assert!(spanned_hdr.contains("0x10"));
+
+    assert!(
+        try_pretty_with_header(
+            &val,
+            &["ok\nheader"],
+            LayoutOptions::default(),
+            RenderMode::StrictFlick
+        )
+        .is_ok()
+    );
+    assert!(
+        try_pretty_spanned_with_header(
+            &spanned,
+            &["ok\nheader"],
+            LayoutOptions::default(),
+            RenderMode::StrictFlick
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn char_literals_parse_format_raw_preservation_and_strict_flick() {
+    let src = r"{ a = 'x'; esc = '\''; nl = '\n'; rocket = '\u{1F680}' }";
+    let ast = parse_text("chars.fln", src).expect("parses chars");
+    assert_eq!(ast.get("a").and_then(Value::as_char), Some('x'));
+    assert_eq!(ast.get("esc").and_then(Value::as_char), Some('\''));
+    assert_eq!(ast.get("nl").and_then(Value::as_char), Some('\n'));
+    assert_eq!(ast.get("rocket").and_then(Value::as_char), Some('🚀'));
+
+    let rendered = try_render_text(&ast, RenderMode::StrictFlick).expect("strict flick renders");
+    assert_eq!(parse_text("re", &rendered).expect("reparses"), ast);
+
+    // Spanned AST preserves raw unicode escape form.
+    let raw_src = r"'\u{41}'";
+    let spanned = parse_spanned("c.fln", raw_src).expect("parses spanned char");
+    assert_eq!(spanned.as_char(), Some('A'));
+    assert_eq!(render_spanned_text(&spanned), raw_src);
+    assert_eq!(format_text("c.fln", raw_src).expect("formats"), raw_src);
+}
+
+#[test]
+fn line_index_and_diagnostic_rendering() {
+    let src = "{\n  a = 1\n  b = 010\n}\n";
+    let idx = LineIndex::new(src);
+    assert_eq!(idx.line_col(src, 0), LineCol { line: 1, column: 1 });
+    let pos = src.find("010").expect("010");
+    assert_eq!(idx.line_col(src, pos), LineCol { line: 3, column: 7 });
+
+    let err = parse_text("cfg.fln", src).expect_err("leading zero");
+    let rendered = err.render(src);
+    assert!(rendered.contains("cfg.fln:3:7"), "got:\n{rendered}");
+    assert!(rendered.contains("  b = 010"), "got:\n{rendered}");
+    assert!(rendered.contains("^^^"), "got:\n{rendered}");
+}
+
+#[test]
+fn value_spanned_accessors_display_hash_and_iterative_drop() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash as _, Hasher as _};
+
+    let src = r#"{ flag = true; ch = 'z'; n = 42; s = "hi"; list = [1, 2]; tup = (1, 2) }"#;
+    let val = parse_text("acc", src).expect("parses");
+    assert_eq!(val.get("flag").and_then(Value::as_bool), Some(true));
+    assert_eq!(val.get("ch").and_then(Value::as_char), Some('z'));
+    assert_eq!(val.get("n").and_then(Value::as_int), Some(42));
+    assert_eq!(val.get("s").and_then(Value::as_str), Some("hi"));
+    assert_eq!(
+        val.get("list").and_then(Value::as_list).map(<[Value]>::len),
+        Some(2)
+    );
+    assert_eq!(
+        val.get("tup").and_then(Value::as_tuple).map(<[Value]>::len),
+        Some(2)
+    );
+    assert!(val.as_record().is_some());
+
+    let sp = parse_spanned("acc", src).expect("spanned");
+    assert_eq!(sp.get("flag").and_then(SpannedValue::as_bool), Some(true));
+    assert_eq!(sp.get("ch").and_then(SpannedValue::as_char), Some('z'));
+    assert_eq!(sp.get("n").and_then(SpannedValue::as_int), Some(42));
+    assert_eq!(sp.get("s").and_then(SpannedValue::as_str), Some("hi"));
+    assert_eq!(format!("{sp}"), render_spanned_text(&sp));
+
+    let mut h1 = DefaultHasher::new();
+    let mut h2 = DefaultHasher::new();
+    sp.hash(&mut h1);
+    sp.clone().hash(&mut h2);
+    assert_eq!(h1.finish(), h2.finish());
+
+    // Iterative Drop handles deep nesting (25,000 levels) without blowing the stack.
+    let mut deep_val = Value::Int(0);
+    let mut deep_sp = SpannedValue::new(
+        SpannedValueKind::Int {
+            value: 0,
+            suffix: None,
+            raw: None,
+        },
+        Span::new(0, 1),
+    );
+    let mut deep_doc = Doc::text("x");
+    for _ in 0..25_000 {
+        deep_val = Value::List(vec![deep_val]);
+        deep_sp = SpannedValue::new(SpannedValueKind::List(vec![deep_sp]), Span::new(0, 1));
+        deep_doc = Doc::group(Doc::nest(2, deep_doc));
+    }
+    drop(deep_val);
+    drop(deep_sp);
+    drop(deep_doc);
 }

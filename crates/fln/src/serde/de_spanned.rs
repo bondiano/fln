@@ -78,6 +78,7 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
             SpannedValueKind::Int { value, .. } => visit_i128(*value, visitor),
             SpannedValueKind::BigInt { value: big, .. } => visit_bigint(big, visitor),
             SpannedValueKind::Float { value, .. } => visitor.visit_f64(value.into_inner()),
+            SpannedValueKind::Char { value, .. } => visitor.visit_char(*value),
             SpannedValueKind::String { value: s, .. } => visitor.visit_borrowed_str(s),
             SpannedValueKind::Tuple(items) | SpannedValueKind::List(items) => {
                 visitor.visit_seq(SpannedSeqAccess::new(items))
@@ -146,11 +147,18 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match &self.value.kind {
             SpannedValueKind::Float { value, .. } => {
+                let raw = value.into_inner();
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "f64 to f32 narrowing follows standard serde float decoding"
+                    reason = "explicit overflow check guarantees finite f32"
                 )]
-                let narrow = value.into_inner() as f32;
+                let narrow = raw as f32;
+                if !narrow.is_finite() {
+                    return Err(
+                        SerdeError::new(format!("float {raw} out of range for `f32`"))
+                            .with_span(self.value.span),
+                    );
+                }
                 with_span(visitor.visit_f32(narrow), self.value.span)
             }
             _ => Err(self.unexpected("f32")),
@@ -168,14 +176,17 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match &self.value.kind {
+            SpannedValueKind::Char { value: ch, .. } => {
+                with_span(visitor.visit_char(*ch), self.value.span)
+            }
             SpannedValueKind::String { value: s, .. } => {
                 let mut chars = s.chars();
                 match (chars.next(), chars.next()) {
                     (Some(ch), None) => with_span(visitor.visit_char(ch), self.value.span),
-                    _ => Err(SerdeError::new(format!(
-                        "expected single-character string, got {s:?}"
-                    ))
-                    .with_span(self.value.span)),
+                    _ => Err(
+                        SerdeError::new(format!("expected single character, got {s:?}"))
+                            .with_span(self.value.span),
+                    ),
                 }
             }
             _ => Err(self.unexpected("char")),
@@ -292,9 +303,17 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
             SpannedValueKind::Unit if len == 0 => visitor
                 .visit_seq(SpannedSeqAccess::new(&[]))
                 .map_err(|e| e.with_span_if_missing(self.value.span)),
-            SpannedValueKind::Tuple(items) | SpannedValueKind::List(items) => visitor
-                .visit_seq(SpannedSeqAccess::new(items))
-                .map_err(|e| e.with_span_if_missing(self.value.span)),
+            SpannedValueKind::Tuple(items) | SpannedValueKind::List(items) => {
+                if items.len() != len {
+                    return Err(
+                        <SerdeError as de::Error>::invalid_length(items.len(), &visitor)
+                            .with_span(self.value.span),
+                    );
+                }
+                visitor
+                    .visit_seq(SpannedSeqAccess::new(items))
+                    .map_err(|e| e.with_span_if_missing(self.value.span))
+            }
             _ => Err(self.unexpected("tuple")),
         }
     }
@@ -362,13 +381,14 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         _name: &'static str,
-        _variants: &'static [&'static str],
+        variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         let span = self.value.span;
         let res = match &self.value.kind {
             SpannedValueKind::Constructor(con) => {
-                if let Some(pairs) = extract_map_pairs(con)
+                if !variants.contains(&"Map")
+                    && let Some(pairs) = extract_map_pairs(con)
                     && let [pair_node] = pairs
                     && let SpannedValueKind::Tuple(pair) = &pair_node.kind
                     && let [key_node, val_node] = pair.as_slice()
@@ -478,6 +498,15 @@ fn deserialize_con_any<'de, V: Visitor<'de>>(
     }
     if let Some(pairs) = extract_map_pairs(con) {
         return visitor.visit_map(SpannedPairListMapAccess::new(pairs));
+    }
+    if con.path.is_empty()
+        && con.name.get_ref() == "Set"
+        && let [arg] = con.args.as_slice()
+        && let SpannedValueKind::List(items) = &arg.kind
+    {
+        return visitor
+            .visit_seq(SpannedSeqAccess::new(items))
+            .map_err(|e| e.with_span_if_missing(span));
     }
     let full = con.full_name();
     let res = match con.args.as_slice() {

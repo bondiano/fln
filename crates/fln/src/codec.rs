@@ -48,21 +48,29 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::convert::Infallible;
 use std::hash::{BuildHasher, Hash};
+use std::marker::PhantomData;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::num::{
+    NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
+    NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
+};
+use std::rc::Rc;
+use std::sync::Arc;
 
 #[cfg(feature = "chrono")]
 use chrono::{DateTime, Utc};
 use fln_ast::{
     BigInt, Constructor, FlnRecord, Float, LayoutOptions, ParseLimits, RenderError, RenderMode,
-    Value, parse_text, parse_text_with_limits, pretty_text, render_text, try_pretty_text,
-    try_render_text,
+    Span, Spanned, SpannedValue, Value, parse_text, parse_text_with_limits, pretty_text,
+    pretty_text_with_options, render_text, try_pretty_text, try_render_text,
 };
 #[cfg(feature = "uuid")]
 use uuid::Uuid;
 
-use crate::error::{DecodeError, DecodeErrors, DecodeResult, Error, Errors, alt};
+use crate::error::{DecodeError, DecodeErrors, DecodeResult, Error, Errors};
 
 /// Converts a value to an FLN AST using [`ToFln`] and renders it onto a single line.
 pub fn encode_text<T: ToFln + ?Sized>(value: &T) -> String {
@@ -72,6 +80,11 @@ pub fn encode_text<T: ToFln + ?Sized>(value: &T) -> String {
 /// Converts a value to an FLN AST using [`ToFln`] and pretty-prints it with default 80-column layout.
 pub fn encode_pretty<T: ToFln + ?Sized>(value: &T) -> String {
     pretty_text(&value.to_fln())
+}
+
+/// Converts a value to an FLN AST using [`ToFln`] and pretty-prints it with custom [`LayoutOptions`].
+pub fn encode_pretty_with_options<T: ToFln + ?Sized>(value: &T, options: LayoutOptions) -> String {
+    pretty_text_with_options(&value.to_fln(), options)
 }
 
 /// Converts a value to an FLN AST using [`ToFln`], validates it under `mode`,
@@ -199,6 +212,32 @@ pub trait FromFln: Sized {
     }
 }
 
+/// A type whose fields can be flattened directly into an enclosing FLN record
+/// when annotated with `#[fln(flatten)]` under `#[derive(ToFln)]`.
+pub trait FlattenToFln {
+    /// Inserts all encoded fields of `self` into `target`.
+    fn flatten_into_record(&self, target: &mut FlnRecord);
+}
+
+/// A type that can be decoded directly from an in-progress [`RecordDecoder`]
+/// when annotated with `#[fln(flatten)]` under `#[derive(FromFln)]`.
+pub trait FlattenFromFln: Sized {
+    /// Whether this flattened type expects unknown fields in the enclosing
+    /// record to be rejected after all direct and flattened fields are decoded.
+    const DENY_UNKNOWN_FIELDS: bool = false;
+
+    /// Returns `true` if any unread field belonging to `Self` is present in `dec`.
+    fn has_any_field(dec: &RecordDecoder<'_>) -> bool;
+
+    /// Decodes `Self` by consuming its fields from `dec`.
+    fn parse_flattened(dec: &mut RecordDecoder<'_>) -> DecodeResult<Self>;
+
+    /// Decodes `Self` from `dec`, collecting all field decoding errors.
+    fn parse_flattened_all(dec: &mut RecordDecoder<'_>) -> Result<Self, DecodeErrors> {
+        Self::parse_flattened(dec).map_err(DecodeErrors::from)
+    }
+}
+
 /// Conversion from FLN `f64` floats used by [`with_fractional`].
 pub trait FromF64: Sized {
     /// Converts an `f64` into `Self`.
@@ -295,6 +334,14 @@ where
     }
 }
 
+/// Matches [`Value::Char`] and passes the `char` to `f`.
+pub fn with_char<T>(value: &Value, f: impl FnOnce(char) -> DecodeResult<T>) -> DecodeResult<T> {
+    match value {
+        Value::Char(c) => f(*c),
+        other => unexpected(other, "char"),
+    }
+}
+
 /// Matches [`Value::String`] and passes the string slice to `f`.
 pub fn with_string<'a, T>(
     value: &'a Value,
@@ -362,23 +409,59 @@ impl<'a> RecordDecoder<'a> {
         aliases: &[&str],
     ) -> DecodeResult<Option<(&'a str, &'a Value)>> {
         let mut matched: Option<(&'a str, &'a Value)> = None;
+        let mut dup_err: Option<DecodeError> = None;
         if let Some((key, val)) = self.record.get_key_value(name) {
             self.seen.insert(key.as_str());
             matched = Some((key.as_str(), val));
         }
+        let mut checked_aliases: Vec<&str> = Vec::with_capacity(aliases.len());
         for &alias in aliases {
+            if alias == name || checked_aliases.contains(&alias) {
+                continue;
+            }
+            checked_aliases.push(alias);
             if let Some((key, val)) = self.record.get_key_value(alias) {
                 self.seen.insert(key.as_str());
-                if matched.is_some() {
-                    return Err(DecodeError::new(format!(
-                        "duplicate field `{name}` (also specified via alias `{alias}`)"
-                    ))
-                    .in_field(alias));
+                if let Some((prev_key, _)) = matched {
+                    dup_err.get_or_insert_with(|| {
+                        DecodeError::new(format!(
+                            "duplicate field `{name}` (specified via `{prev_key}` and `{alias}`)"
+                        ))
+                        .in_field(alias)
+                    });
+                } else {
+                    matched = Some((key.as_str(), val));
                 }
-                matched = Some((key.as_str(), val));
             }
         }
+        if let Some(err) = dup_err {
+            return Err(err);
+        }
         Ok(matched)
+    }
+
+    /// Returns `true` if `name` exists in the record and has not yet been consumed.
+    pub fn has_unread(&self, name: &str) -> bool {
+        self.record.contains_key(name) && !self.seen.contains(name)
+    }
+
+    /// Returns `true` if any key in `names` exists in the record and has not yet been consumed.
+    pub fn has_unread_any(&self, names: &[&str]) -> bool {
+        names.iter().any(|name| self.has_unread(name))
+    }
+
+    /// Marks every currently unread field in the record as read and returns `(key, value)` pairs.
+    pub fn take_remaining_entries(&mut self) -> Vec<(&'a str, &'a Value)> {
+        let remaining: Vec<(&'a str, &'a Value)> = self
+            .record
+            .iter()
+            .filter(|(k, _)| !self.seen.contains(k.as_str()))
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        for &(k, _) in &remaining {
+            self.seen.insert(k);
+        }
+        remaining
     }
 
     /// Decodes a required field `name` via [`FromFln`].
@@ -490,6 +573,77 @@ impl<'a> RecordDecoder<'a> {
         }
     }
 
+    /// Decodes an optional field `name` via [`FromFln::parse_fln_all`], returning `Ok(None)` when absent.
+    pub fn field_opt_all<T: FromFln>(&mut self, name: &str) -> Result<Option<T>, DecodeErrors> {
+        self.field_opt_aliases_all(name, &[])
+    }
+
+    /// Decodes an optional field `name` with a custom closure, returning `Ok(None)` when absent.
+    pub fn field_opt_with<T>(
+        &mut self,
+        name: &str,
+        decoder: impl FnOnce(&'a Value) -> DecodeResult<T>,
+    ) -> DecodeResult<Option<T>> {
+        self.field_opt_aliases_with(name, &[], decoder)
+    }
+
+    /// Decodes an optional field `name` with a custom multi-error closure.
+    pub fn field_opt_with_all<T>(
+        &mut self,
+        name: &str,
+        decoder: impl FnOnce(&'a Value) -> Result<T, DecodeErrors>,
+    ) -> Result<Option<T>, DecodeErrors> {
+        self.field_opt_aliases_with_all(name, &[], decoder)
+    }
+
+    /// Decodes field `name` via [`FromFln::parse_fln_all`], falling back to `T::default()` when absent.
+    pub fn field_or_default_all<T: FromFln + Default>(
+        &mut self,
+        name: &str,
+    ) -> Result<T, DecodeErrors> {
+        self.field_or_default_aliases_all(name, &[])
+    }
+
+    /// Decodes field `name` (or any of `aliases`) via [`FromFln::parse_fln_all`], falling back to `T::default()`.
+    pub fn field_or_default_aliases_all<T: FromFln + Default>(
+        &mut self,
+        name: &str,
+        aliases: &[&str],
+    ) -> Result<T, DecodeErrors> {
+        self.field_or_else_aliases_all(name, aliases, T::default)
+    }
+
+    /// Decodes field `name` via [`FromFln::parse_fln_all`], falling back to `default()`.
+    pub fn field_or_else_all<T: FromFln>(
+        &mut self,
+        name: &str,
+        default: impl FnOnce() -> T,
+    ) -> Result<T, DecodeErrors> {
+        self.field_or_else_aliases_all(name, &[], default)
+    }
+
+    /// Decodes field `name` (or any of `aliases`) via [`FromFln::parse_fln_all`], falling back to `default()`.
+    pub fn field_or_else_aliases_all<T: FromFln>(
+        &mut self,
+        name: &str,
+        aliases: &[&str],
+        default: impl FnOnce() -> T,
+    ) -> Result<T, DecodeErrors> {
+        match self.field_opt_aliases_all(name, aliases)? {
+            Some(val) => Ok(val),
+            None => Ok(default()),
+        }
+    }
+
+    /// Decodes a required field `name` with a custom multi-error closure.
+    pub fn field_with_all<T>(
+        &mut self,
+        name: &str,
+        decoder: impl FnOnce(&'a Value) -> Result<T, DecodeErrors>,
+    ) -> Result<T, DecodeErrors> {
+        self.field_aliases_with_all(name, &[], decoder)
+    }
+
     /// Decodes a required field `name` with a custom closure.
     pub fn field_with<T>(
         &mut self,
@@ -580,30 +734,41 @@ impl<'a> RecordDecoder<'a> {
 #[doc(hidden)]
 pub fn flatten_into_record(target: &mut FlnRecord, value: Value) {
     match value {
-        Value::Record(fields) => target.extend(fields),
-        Value::Constructor(con) if con.path.is_empty() => {
-            if con.name == "None" && con.args.is_empty() {
+        Value::Record(_) => {
+            if let Some(fields) = value.into_record() {
+                target.extend(fields);
+            }
+        }
+        Value::Constructor(_) => {
+            let Some(con) = value.into_constructor() else {
+                return;
+            };
+            if con.path.is_empty() && con.name == "None" && con.args.is_empty() {
                 return;
             }
-            if con.name == "Some" && con.args.len() == 1 {
+            if con.path.is_empty() && con.name == "Some" && con.args.len() == 1 {
                 let inner = con.args.into_iter().next().expect("single Some arg");
                 flatten_into_record(target, inner);
                 return;
             }
-            if con.name == "Map"
+            if con.path.is_empty()
+                && con.name == "Map"
                 && con.args.len() == 1
                 && matches!(con.args.first(), Some(Value::List(_)))
             {
-                let Some(Value::List(entries)) = con.args.into_iter().next() else {
-                    unreachable!("checked list argument");
-                };
+                let entries = con
+                    .args
+                    .into_iter()
+                    .next()
+                    .and_then(Value::into_list)
+                    .expect("checked list argument");
                 for entry in entries {
-                    if let Value::Tuple(mut pair) = entry
+                    if let Some(mut pair) = entry.into_tuple()
                         && pair.len() == 2
                     {
                         let val = pair.pop().expect("pair value");
                         let key = pair.pop().expect("pair key");
-                        if let Value::String(k) = key {
+                        if let Some(k) = key.into_string() {
                             target.insert(k, val);
                             continue;
                         }
@@ -777,15 +942,60 @@ impl<T: ToFln + ?Sized> ToFln for Box<T> {
     }
 }
 
+impl<T: ToFln + ?Sized> ToFln for Arc<T> {
+    fn to_fln(&self) -> Value {
+        (**self).to_fln()
+    }
+}
+
+impl<T: ToFln + ?Sized> ToFln for Rc<T> {
+    fn to_fln(&self) -> Value {
+        (**self).to_fln()
+    }
+}
+
 impl<T: ToFln + ToOwned + ?Sized> ToFln for Cow<'_, T> {
     fn to_fln(&self) -> Value {
         self.as_ref().to_fln()
     }
 }
 
+impl<T: ToFln> ToFln for Spanned<T> {
+    fn to_fln(&self) -> Value {
+        self.get_ref().to_fln()
+    }
+}
+
+impl ToFln for SpannedValue {
+    fn to_fln(&self) -> Value {
+        self.to_value()
+    }
+}
+
 impl ToFln for Value {
     fn to_fln(&self) -> Value {
         self.clone()
+    }
+}
+
+impl ToFln for Float {
+    fn to_fln(&self) -> Value {
+        Value::Float(*self)
+    }
+}
+
+impl ToFln for Span {
+    fn to_fln(&self) -> Value {
+        Value::Record(BTreeMap::from([
+            ("start".to_owned(), self.start.to_fln()),
+            ("end".to_owned(), self.end.to_fln()),
+        ]))
+    }
+}
+
+impl<T: ?Sized> ToFln for PhantomData<T> {
+    fn to_fln(&self) -> Value {
+        Value::Unit
     }
 }
 
@@ -821,7 +1031,7 @@ impl ToFln for String {
 
 impl ToFln for char {
     fn to_fln(&self) -> Value {
-        Value::String(self.to_string())
+        Value::Char(*self)
     }
 }
 
@@ -919,6 +1129,60 @@ impl<T: ToFln> ToFln for LinkedList<T> {
         Value::List(self.iter().map(ToFln::to_fln).collect())
     }
 }
+
+impl<T: ToFln> ToFln for VecDeque<T> {
+    fn to_fln(&self) -> Value {
+        Value::List(self.iter().map(ToFln::to_fln).collect())
+    }
+}
+
+macro_rules! impl_to_fln_nonzero {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl ToFln for $ty {
+                fn to_fln(&self) -> Value {
+                    self.get().to_fln()
+                }
+            }
+        )+
+    };
+}
+
+impl_to_fln_nonzero!(
+    NonZeroI8,
+    NonZeroI16,
+    NonZeroI32,
+    NonZeroI64,
+    NonZeroI128,
+    NonZeroIsize,
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroU128,
+    NonZeroUsize,
+);
+
+macro_rules! impl_to_fln_display_str {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl ToFln for $ty {
+                fn to_fln(&self) -> Value {
+                    Value::String(self.to_string())
+                }
+            }
+        )+
+    };
+}
+
+impl_to_fln_display_str!(
+    IpAddr,
+    Ipv4Addr,
+    Ipv6Addr,
+    SocketAddr,
+    SocketAddrV4,
+    SocketAddrV6,
+);
 
 impl<T: ToFln> ToFln for BTreeSet<T> {
     fn to_fln(&self) -> Value {
@@ -1039,17 +1303,177 @@ impl FromFln for Box<str> {
     }
 }
 
+impl FromFln for Arc<str> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        with_string(value, |s| Ok(s.into()))
+    }
+}
+
+impl FromFln for Rc<str> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        with_string(value, |s| Ok(s.into()))
+    }
+}
+
+impl<T: FromFln> FromFln for Box<T> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        T::parse_fln(value).map(Self::new)
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        T::parse_fln_all(value).map(Self::new)
+    }
+}
+
+impl<T: FromFln> FromFln for Arc<T> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        T::parse_fln(value).map(Self::new)
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        T::parse_fln_all(value).map(Self::new)
+    }
+}
+
+impl<T: FromFln> FromFln for Rc<T> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        T::parse_fln(value).map(Self::new)
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        T::parse_fln_all(value).map(Self::new)
+    }
+}
+
+impl<T: FromFln> FromFln for Box<[T]> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        Vec::<T>::parse_fln(value).map(Vec::into_boxed_slice)
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        Vec::<T>::parse_fln_all(value).map(Vec::into_boxed_slice)
+    }
+}
+
+impl<T: FromFln> FromFln for Arc<[T]> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        Vec::<T>::parse_fln(value).map(Self::from)
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        Vec::<T>::parse_fln_all(value).map(Self::from)
+    }
+}
+
+impl<T: FromFln> FromFln for Rc<[T]> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        Vec::<T>::parse_fln(value).map(Self::from)
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        Vec::<T>::parse_fln_all(value).map(Self::from)
+    }
+}
+
+impl<T: ToOwned + ?Sized> FromFln for Cow<'_, T>
+where
+    T::Owned: FromFln,
+{
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        T::Owned::parse_fln(value).map(Cow::Owned)
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        T::Owned::parse_fln_all(value).map(Cow::Owned)
+    }
+}
+
+impl<T: ?Sized> FromFln for PhantomData<T> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        with_unit(value, || Ok(Self))
+    }
+}
+
+impl FromFln for Float {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        with_float(value, |f| {
+            Self::try_new(f).map_err(|err| DecodeError::new(err.to_string()))
+        })
+    }
+}
+
+impl FromFln for Span {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        match value {
+            Value::Record(rec) => {
+                let mut dec = RecordDecoder::new(rec);
+                let start: usize = dec.field("start")?;
+                let end: usize = dec.field("end")?;
+                dec.finish()?;
+                Ok(Self::new(start, end))
+            }
+            Value::Tuple(items) => match items.as_slice() {
+                [start, end] => Ok(Self::new(
+                    usize::parse_fln(start).map_err(|e| e.in_index(0))?,
+                    usize::parse_fln(end).map_err(|e| e.in_index(1))?,
+                )),
+                _ => Err(DecodeError::new("Span tuple expects exactly 2 elements")),
+            },
+            other => Err(DecodeError::unexpected_any(other, ["record", "tuple"])),
+        }
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        match value {
+            Value::Record(rec) => {
+                let mut dec = RecordDecoder::new(rec);
+                let mut errs = Vec::new();
+                let start = match dec.field_all::<usize>("start") {
+                    Ok(v) => Some(v),
+                    Err(es) => {
+                        errs.extend(es);
+                        None
+                    }
+                };
+                let end = match dec.field_all::<usize>("end") {
+                    Ok(v) => Some(v),
+                    Err(es) => {
+                        errs.extend(es);
+                        None
+                    }
+                };
+                errs.extend(dec.unknown_field_errors());
+                match (start, end, errs.is_empty()) {
+                    (Some(s), Some(e), true) => Ok(Self::new(s, e)),
+                    _ => Err(DecodeErrors::new(errs)),
+                }
+            }
+            Value::Tuple(_) => {
+                <(usize, usize)>::parse_fln_all(value).map(|(start, end)| Self::new(start, end))
+            }
+            other => Err(DecodeErrors::from(DecodeError::unexpected_any(
+                other,
+                ["record", "tuple"],
+            ))),
+        }
+    }
+}
+
 impl FromFln for char {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        with_string(value, |s| {
-            let mut chars = s.chars();
-            match (chars.next(), chars.next()) {
-                (Some(ch), None) => Ok(ch),
-                _ => Err(DecodeError::new(format!(
-                    "expected single-character string, got {s:?}"
-                ))),
+        match value {
+            Value::Char(ch) => Ok(*ch),
+            Value::String(s) => {
+                let mut chars = s.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => Ok(ch),
+                    _ => Err(DecodeError::new(format!(
+                        "expected single character, got {s:?}"
+                    ))),
+                }
             }
-        })
+            other => Err(DecodeError::unexpected_any(other, ["char", "string"])),
+        }
     }
 }
 
@@ -1101,27 +1525,49 @@ impl FromFln for f64 {
 
 impl FromFln for f32 {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        with_fractional(value, Ok)
+        with_float(value, |d| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "explicit overflow check guarantees finite f32"
+            )]
+            let narrowed = d as Self;
+            if narrowed.is_finite() {
+                Ok(narrowed)
+            } else {
+                Err(DecodeError::new(format!(
+                    "float {d} out of range for `f32`"
+                )))
+            }
+        })
     }
 }
 
 impl<T: FromFln> FromFln for Option<T> {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        alt(
-            with_constructor("None", value, |args| {
-                if args.is_empty() {
+        match value {
+            Value::Constructor(con) if con.path.is_empty() && con.name == "None" => {
+                if con.args.is_empty() {
                     Ok(None)
                 } else {
                     Err(DecodeError::new("`None` takes no arguments"))
                 }
-            }),
-            || {
-                with_constructor("Some", value, |args| match args {
+            }
+            Value::Constructor(con) if con.path.is_empty() && con.name == "Some" => {
+                match con.args.as_slice() {
                     [inner] => T::parse_fln(inner).map(Some).map_err(|e| e.in_arg(0)),
                     _ => Err(DecodeError::new("`Some` expects exactly 1 argument")),
-                })
-            },
-        )
+                }
+            }
+            Value::Constructor(con) => Err(DecodeError::new(format!(
+                "unexpected constructor `{}`",
+                con.full_name()
+            ))
+            .with_expected(["constructor `None`", "constructor `Some`"])),
+            other => Err(DecodeError::unexpected_any(
+                other,
+                ["constructor `None`", "constructor `Some`"],
+            )),
+        }
     }
 
     fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
@@ -1144,18 +1590,29 @@ impl<T: FromFln> FromFln for Option<T> {
 
 impl<T: FromFln, E: FromFln> FromFln for Result<T, E> {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        alt(
-            with_constructor("Ok", value, |args| match args {
-                [inner] => T::parse_fln(inner).map(Ok).map_err(|e| e.in_arg(0)),
-                _ => Err(DecodeError::new("`Ok` expects exactly 1 argument")),
-            }),
-            || {
-                with_constructor("Err", value, |args| match args {
+        match value {
+            Value::Constructor(con) if con.path.is_empty() && con.name == "Ok" => {
+                match con.args.as_slice() {
+                    [inner] => T::parse_fln(inner).map(Ok).map_err(|e| e.in_arg(0)),
+                    _ => Err(DecodeError::new("`Ok` expects exactly 1 argument")),
+                }
+            }
+            Value::Constructor(con) if con.path.is_empty() && con.name == "Err" => {
+                match con.args.as_slice() {
                     [inner] => E::parse_fln(inner).map(Err).map_err(|e| e.in_arg(0)),
                     _ => Err(DecodeError::new("`Err` expects exactly 1 argument")),
-                })
-            },
-        )
+                }
+            }
+            Value::Constructor(con) => Err(DecodeError::new(format!(
+                "unexpected constructor `{}`",
+                con.full_name()
+            ))
+            .with_expected(["constructor `Ok`", "constructor `Err`"])),
+            other => Err(DecodeError::unexpected_any(
+                other,
+                ["constructor `Ok`", "constructor `Err`"],
+            )),
+        }
     }
 
     fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
@@ -1213,6 +1670,22 @@ fn decode_list_items_all<T: FromFln, C: FromIterator<T>>(
     }
 }
 
+fn decode_set<T: FromFln, C: FromIterator<T>>(value: &Value) -> DecodeResult<C> {
+    match value {
+        Value::Constructor(con) if con.path.is_empty() && con.name == "Set" => {
+            match con.args.as_slice() {
+                [list] => with_list(list, decode_list_items),
+                _ => Err(DecodeError::new("`Set` expects a single list argument")),
+            }
+        }
+        Value::List(items) => decode_list_items(items),
+        other => Err(DecodeError::unexpected_any(
+            other,
+            ["constructor `Set`", "list"],
+        )),
+    }
+}
+
 fn decode_set_all<T: FromFln, C: FromIterator<T>>(value: &Value) -> Result<C, DecodeErrors> {
     if let Value::Constructor(con) = value
         && con.path.is_empty()
@@ -1233,6 +1706,41 @@ fn decode_set_all<T: FromFln, C: FromIterator<T>>(value: &Value) -> Result<C, De
         value,
         ["constructor `Set`", "list"],
     )))
+}
+
+impl<T: FromFln, const N: usize> FromFln for [T; N] {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        with_list(value, |items| {
+            if items.len() != N {
+                return Err(DecodeError::new(format!(
+                    "expected list of length {N}, got {}",
+                    items.len()
+                )));
+            }
+            let decoded: Vec<T> = decode_list_items(items)?;
+            decoded
+                .try_into()
+                .map_err(|_| DecodeError::new(format!("expected list of length {N}")))
+        })
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        match value {
+            Value::List(items) => {
+                if items.len() != N {
+                    return Err(DecodeErrors::from(DecodeError::new(format!(
+                        "expected list of length {N}, got {}",
+                        items.len()
+                    ))));
+                }
+                let decoded: Vec<T> = decode_list_items_all(items)?;
+                decoded.try_into().map_err(|_| {
+                    DecodeErrors::from(DecodeError::new(format!("expected list of length {N}")))
+                })
+            }
+            other => Err(DecodeErrors::from(DecodeError::unexpected(other, "list"))),
+        }
+    }
 }
 
 impl<T: FromFln> FromFln for Vec<T> {
@@ -1261,15 +1769,22 @@ impl<T: FromFln> FromFln for LinkedList<T> {
     }
 }
 
+impl<T: FromFln> FromFln for VecDeque<T> {
+    fn parse_fln(value: &Value) -> DecodeResult<Self> {
+        with_list(value, decode_list_items)
+    }
+
+    fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
+        match value {
+            Value::List(items) => decode_list_items_all(items),
+            other => Err(DecodeErrors::from(DecodeError::unexpected(other, "list"))),
+        }
+    }
+}
+
 impl<T: FromFln + Ord> FromFln for BTreeSet<T> {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        alt(
-            with_constructor("Set", value, |args| match args {
-                [list] => with_list(list, decode_list_items),
-                _ => Err(DecodeError::new("`Set` expects a single list argument")),
-            }),
-            || with_list(value, decode_list_items),
-        )
+        decode_set(value)
     }
 
     fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
@@ -1279,13 +1794,7 @@ impl<T: FromFln + Ord> FromFln for BTreeSet<T> {
 
 impl<T: FromFln + Eq + Hash, S: BuildHasher + Default> FromFln for HashSet<T, S> {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        alt(
-            with_constructor("Set", value, |args| match args {
-                [list] => with_list(list, decode_list_items),
-                _ => Err(DecodeError::new("`Set` expects a single list argument")),
-            }),
-            || with_list(value, decode_list_items),
-        )
+        decode_set(value)
     }
 
     fn parse_fln_all(value: &Value) -> Result<Self, DecodeErrors> {
@@ -1296,26 +1805,28 @@ impl<T: FromFln + Eq + Hash, S: BuildHasher + Default> FromFln for HashSet<T, S>
 fn decode_map_entries<K: FromFln, V: FromFln, C: FromIterator<(K, V)>>(
     value: &Value,
 ) -> DecodeResult<C> {
-    alt(
-        with_constructor("Map", value, |args| match args {
-            [list] => decode_pair_list(list),
-            _ => Err(DecodeError::new("`Map` expects a single list argument")),
-        }),
-        || {
-            alt(decode_pair_list(value), || {
-                with_record(value, |rec| {
-                    rec.iter()
-                        .map(|(k, v)| {
-                            let key = K::parse_fln(&Value::String(k.clone()))
-                                .map_err(|e| e.in_field(k.clone()))?;
-                            let val = V::parse_fln(v).map_err(|e| e.in_field(k.clone()))?;
-                            Ok((key, val))
-                        })
-                        .collect()
-                })
+    match value {
+        Value::Constructor(con) if con.path.is_empty() && con.name == "Map" => {
+            match con.args.as_slice() {
+                [list] => decode_pair_list(list),
+                _ => Err(DecodeError::new("`Map` expects a single list argument")),
+            }
+        }
+        Value::List(items) => decode_list_items::<(K, V), C>(items),
+        Value::Record(rec) => rec
+            .iter()
+            .map(|(k, v)| {
+                let key =
+                    K::parse_fln(&Value::String(k.clone())).map_err(|e| e.in_field(k.clone()))?;
+                let val = V::parse_fln(v).map_err(|e| e.in_field(k.clone()))?;
+                Ok((key, val))
             })
-        },
-    )
+            .collect(),
+        other => Err(DecodeError::unexpected_any(
+            other,
+            ["constructor `Map`", "list", "record"],
+        )),
+    }
 }
 
 fn decode_map_entries_all<K: FromFln, V: FromFln, C: FromIterator<(K, V)>>(
@@ -1457,28 +1968,334 @@ impl_tuple_from_fln!(
 #[cfg(feature = "chrono")]
 impl FromFln for DateTime<Utc> {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        alt(
-            with_constructor("Instant", value, |args| match args {
-                [arg] => with_string(arg, parse_utc_inst),
-                _ => Err(DecodeError::new(
-                    "`Instant` expects a single string argument",
-                )),
-            }),
-            || with_string(value, parse_utc_inst),
-        )
+        match value {
+            Value::Constructor(con) if con.path.is_empty() && con.name == "Instant" => {
+                match con.args.as_slice() {
+                    [arg] => with_string(arg, parse_utc_inst).map_err(|e| e.in_arg(0)),
+                    _ => Err(DecodeError::new(
+                        "`Instant` expects a single string argument",
+                    )),
+                }
+            }
+            Value::String(s) => parse_utc_inst(s),
+            other => Err(DecodeError::unexpected_any(
+                other,
+                ["constructor `Instant`", "string"],
+            )),
+        }
     }
 }
 
 #[cfg(feature = "uuid")]
 impl FromFln for Uuid {
     fn parse_fln(value: &Value) -> DecodeResult<Self> {
-        alt(
-            with_constructor("Uuid", value, |args| match args {
-                [arg] => with_string(arg, parse_uuid),
-                _ => Err(DecodeError::new("`Uuid` expects a single string argument")),
-            }),
-            || with_string(value, parse_uuid),
-        )
+        match value {
+            Value::Constructor(con) if con.path.is_empty() && con.name == "Uuid" => {
+                match con.args.as_slice() {
+                    [arg] => with_string(arg, parse_uuid).map_err(|e| e.in_arg(0)),
+                    _ => Err(DecodeError::new("`Uuid` expects a single string argument")),
+                }
+            }
+            Value::String(s) => parse_uuid(s),
+            other => Err(DecodeError::unexpected_any(
+                other,
+                ["constructor `Uuid`", "string"],
+            )),
+        }
+    }
+}
+
+macro_rules! impl_from_fln_nonzero {
+    ($(($nz:ty, $prim:ty)),+ $(,)?) => {
+        $(
+            impl FromFln for $nz {
+                fn parse_fln(value: &Value) -> DecodeResult<Self> {
+                    let raw = <$prim>::parse_fln(value)?;
+                    Self::new(raw).ok_or_else(|| {
+                        DecodeError::new(concat!("expected non-zero `", stringify!($prim), "`"))
+                    })
+                }
+            }
+        )+
+    };
+}
+
+impl_from_fln_nonzero!(
+    (NonZeroI8, i8),
+    (NonZeroI16, i16),
+    (NonZeroI32, i32),
+    (NonZeroI64, i64),
+    (NonZeroI128, i128),
+    (NonZeroIsize, isize),
+    (NonZeroU8, u8),
+    (NonZeroU16, u16),
+    (NonZeroU32, u32),
+    (NonZeroU64, u64),
+    (NonZeroU128, u128),
+    (NonZeroUsize, usize),
+);
+
+macro_rules! impl_from_fln_from_str {
+    ($(($ty:ty, $label:literal)),+ $(,)?) => {
+        $(
+            impl FromFln for $ty {
+                fn parse_fln(value: &Value) -> DecodeResult<Self> {
+                    with_string(value, |s| {
+                        s.parse::<Self>().map_err(|_| {
+                            DecodeError::new(format!("invalid {}: {s:?}", $label))
+                        })
+                    })
+                }
+            }
+        )+
+    };
+}
+
+impl_from_fln_from_str!(
+    (IpAddr, "IP address"),
+    (Ipv4Addr, "IPv4 address"),
+    (Ipv6Addr, "IPv6 address"),
+    (SocketAddr, "socket address"),
+    (SocketAddrV4, "IPv4 socket address"),
+    (SocketAddrV6, "IPv6 socket address"),
+);
+
+// ---------------------------------------------------------------------------
+// Standard FlattenToFln / FlattenFromFln implementations
+// ---------------------------------------------------------------------------
+
+impl<T: FlattenToFln + ?Sized> FlattenToFln for &T {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        (**self).flatten_into_record(target);
+    }
+}
+
+impl<T: FlattenToFln + ?Sized> FlattenToFln for Box<T> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        (**self).flatten_into_record(target);
+    }
+}
+
+impl<T: FlattenToFln + ?Sized> FlattenToFln for Arc<T> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        (**self).flatten_into_record(target);
+    }
+}
+
+impl<T: FlattenToFln + ?Sized> FlattenToFln for Rc<T> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        (**self).flatten_into_record(target);
+    }
+}
+
+impl<T: FlattenToFln> FlattenToFln for Spanned<T> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        self.get_ref().flatten_into_record(target);
+    }
+}
+
+impl<T: FlattenToFln> FlattenToFln for Option<T> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        if let Some(inner) = self {
+            inner.flatten_into_record(target);
+        }
+    }
+}
+
+impl<V: ToFln> FlattenToFln for BTreeMap<String, V> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        for (k, v) in self {
+            target.insert(k.clone(), v.to_fln());
+        }
+    }
+}
+
+impl<V: ToFln, S: BuildHasher> FlattenToFln for HashMap<String, V, S> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        for (k, v) in self {
+            target.insert(k.clone(), v.to_fln());
+        }
+    }
+}
+
+impl<V: ToFln> FlattenToFln for BTreeMap<Spanned<String>, V> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        for (k, v) in self {
+            target.insert(k.get_ref().clone(), v.to_fln());
+        }
+    }
+}
+
+impl<V: ToFln, S: BuildHasher> FlattenToFln for HashMap<Spanned<String>, V, S> {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        for (k, v) in self {
+            target.insert(k.get_ref().clone(), v.to_fln());
+        }
+    }
+}
+
+impl FlattenToFln for Value {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        flatten_into_record(target, self.clone());
+    }
+}
+
+impl FlattenToFln for SpannedValue {
+    fn flatten_into_record(&self, target: &mut FlnRecord) {
+        flatten_into_record(target, self.to_value());
+    }
+}
+
+impl<T: FlattenFromFln> FlattenFromFln for Option<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened(dec: &mut RecordDecoder<'_>) -> DecodeResult<Self> {
+        if T::has_any_field(dec) {
+            T::parse_flattened(dec).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn parse_flattened_all(dec: &mut RecordDecoder<'_>) -> Result<Self, DecodeErrors> {
+        if T::has_any_field(dec) {
+            T::parse_flattened_all(dec).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl<T: FlattenFromFln> FlattenFromFln for Box<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened(dec: &mut RecordDecoder<'_>) -> DecodeResult<Self> {
+        T::parse_flattened(dec).map(Self::new)
+    }
+
+    fn parse_flattened_all(dec: &mut RecordDecoder<'_>) -> Result<Self, DecodeErrors> {
+        T::parse_flattened_all(dec).map(Self::new)
+    }
+}
+
+impl<T: FlattenFromFln> FlattenFromFln for Arc<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened(dec: &mut RecordDecoder<'_>) -> DecodeResult<Self> {
+        T::parse_flattened(dec).map(Self::new)
+    }
+
+    fn parse_flattened_all(dec: &mut RecordDecoder<'_>) -> Result<Self, DecodeErrors> {
+        T::parse_flattened_all(dec).map(Self::new)
+    }
+}
+
+impl<T: FlattenFromFln> FlattenFromFln for Rc<T> {
+    const DENY_UNKNOWN_FIELDS: bool = T::DENY_UNKNOWN_FIELDS;
+
+    fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
+        T::has_any_field(dec)
+    }
+
+    fn parse_flattened(dec: &mut RecordDecoder<'_>) -> DecodeResult<Self> {
+        T::parse_flattened(dec).map(Self::new)
+    }
+
+    fn parse_flattened_all(dec: &mut RecordDecoder<'_>) -> Result<Self, DecodeErrors> {
+        T::parse_flattened_all(dec).map(Self::new)
+    }
+}
+
+impl<V: FromFln> FlattenFromFln for BTreeMap<String, V> {
+    fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened(dec: &mut RecordDecoder<'_>) -> DecodeResult<Self> {
+        let mut out = Self::new();
+        for (k, v) in dec.take_remaining_entries() {
+            let val = V::parse_fln(v).map_err(|e| e.in_field(k))?;
+            out.insert(k.to_owned(), val);
+        }
+        Ok(out)
+    }
+
+    fn parse_flattened_all(dec: &mut RecordDecoder<'_>) -> Result<Self, DecodeErrors> {
+        let mut out = Self::new();
+        let mut errs = Vec::new();
+        for (k, v) in dec.take_remaining_entries() {
+            match V::parse_fln_all(v) {
+                Ok(val) => {
+                    out.insert(k.to_owned(), val);
+                }
+                Err(es) => errs.extend(es.in_field(k)),
+            }
+        }
+        if errs.is_empty() {
+            Ok(out)
+        } else {
+            Err(DecodeErrors::new(errs))
+        }
+    }
+}
+
+impl<V: FromFln, S: BuildHasher + Default> FlattenFromFln for HashMap<String, V, S> {
+    fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened(dec: &mut RecordDecoder<'_>) -> DecodeResult<Self> {
+        let mut out = Self::default();
+        for (k, v) in dec.take_remaining_entries() {
+            let val = V::parse_fln(v).map_err(|e| e.in_field(k))?;
+            out.insert(k.to_owned(), val);
+        }
+        Ok(out)
+    }
+
+    fn parse_flattened_all(dec: &mut RecordDecoder<'_>) -> Result<Self, DecodeErrors> {
+        let mut out = Self::default();
+        let mut errs = Vec::new();
+        for (k, v) in dec.take_remaining_entries() {
+            match V::parse_fln_all(v) {
+                Ok(val) => {
+                    out.insert(k.to_owned(), val);
+                }
+                Err(es) => errs.extend(es.in_field(k)),
+            }
+        }
+        if errs.is_empty() {
+            Ok(out)
+        } else {
+            Err(DecodeErrors::new(errs))
+        }
+    }
+}
+
+impl FlattenFromFln for Value {
+    fn has_any_field(dec: &RecordDecoder<'_>) -> bool {
+        !dec.remaining_fields().is_empty()
+    }
+
+    fn parse_flattened(dec: &mut RecordDecoder<'_>) -> DecodeResult<Self> {
+        let map = dec
+            .take_remaining_entries()
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.clone()))
+            .collect();
+        Ok(Self::Record(map))
     }
 }
 
@@ -1496,7 +2313,7 @@ fn format_utc_inst(dt: DateTime<Utc>) -> String {
 }
 
 #[cfg(feature = "chrono")]
-fn parse_utc_inst(text: &str) -> DecodeResult<DateTime<Utc>> {
+pub(crate) fn parse_utc_inst(text: &str) -> DecodeResult<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
         return Ok(dt.with_timezone(&Utc));
     }
@@ -1512,6 +2329,6 @@ fn parse_utc_inst(text: &str) -> DecodeResult<DateTime<Utc>> {
 }
 
 #[cfg(feature = "uuid")]
-fn parse_uuid(text: &str) -> DecodeResult<Uuid> {
+pub(crate) fn parse_uuid(text: &str) -> DecodeResult<Uuid> {
     Uuid::parse_str(text).map_err(|_| DecodeError::new("invalid UUID string"))
 }

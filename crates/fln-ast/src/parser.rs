@@ -6,25 +6,40 @@
 //! tuples `(a, b)`, layout-aligned or semicolon-separated records
 //! `{ f = v; ... }`, and qualified constructor applications `Mod.Con arg1 arg2`.
 
+use alloc::borrow::ToOwned as _;
+use alloc::collections::BTreeMap;
+#[cfg(not(feature = "std"))]
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::error::Error;
+use core::fmt;
+use core::mem;
+#[cfg(feature = "std")]
 use std::collections::HashSet;
-use std::error::Error;
-use std::fmt;
-use std::mem;
 
 use fln_literals::{
     CommentKind, InterpolationMode, Keyword, NumSuffix, NumberKind, Radix, StringScanOutcome,
-    StringStyle, bigint_digits, bigint_to_decimal, decode_string, float32_value,
-    is_numbered_placeholder, number_value, raw_string_hashes, scan_block_comment_recover,
-    scan_line_comment, scan_number_recover, scan_raw_string_recover, scan_string_recover,
-    unsigned_integer_value,
+    StringStyle, bigint_digits, bigint_to_decimal, decode_char, decode_string, escape_char,
+    float32_value, is_numbered_placeholder, number_value, raw_string_hashes,
+    scan_block_comment_recover, scan_char_recover, scan_line_comment, scan_number_recover,
+    scan_raw_string_recover, scan_string_recover, unsigned_integer_value,
 };
 
 use crate::bigint::BigInt;
+use crate::diagnostic::render_diagnostic;
 use crate::float::Float;
 use crate::format::Comment;
-use crate::span::{Span, Spanned};
+use crate::span::{LineIndex, Span, Spanned};
 use crate::spanned::{SpannedConstructor, SpannedField, SpannedValue, SpannedValueKind};
 use crate::value::Value;
+
+#[cfg(feature = "std")]
+type FieldSet<'a> = HashSet<&'a str>;
+#[cfg(not(feature = "std"))]
+type FieldSet<'a> = BTreeSet<&'a str>;
 
 /// Configurable resource bounds for parsing `.fln` documents.
 ///
@@ -129,6 +144,17 @@ impl ParseError {
     pub fn expected(&self) -> &[String] {
         &self.expected
     }
+
+    /// Formats this parse error with a highlighted source line snippet and caret underline.
+    pub fn render(&self, source: &str) -> String {
+        render_diagnostic(
+            &self.source_name,
+            source,
+            Some(self.span),
+            &self.message,
+            &self.expected,
+        )
+    }
 }
 
 impl fmt::Display for ParseError {
@@ -230,7 +256,7 @@ pub(crate) fn parse_spanned_with_comments(
     let mut parser = Parser::with_limits(source_name, source, limits);
     parser.check_input_size()?;
     let mut comments = Vec::new();
-    let (toks, errors) = tokenize_recover(source_name, source, Some(&mut comments));
+    let (toks, errors) = tokenize(source_name, source, Some(&mut comments), LexMode::FailFast);
     if let Some(first) = errors.into_iter().next() {
         return Err(first);
     }
@@ -238,6 +264,111 @@ pub(crate) fn parse_spanned_with_comments(
     parser.lexed = true;
     let spanned = parser.parse_doc_spanned()?;
     Ok((spanned, comments))
+}
+
+/// Parses comma-separated list elements without enclosing `[` `]` (used by `fln::qq::fln_list!`).
+#[doc(hidden)]
+pub fn parse_list_body(source_name: &str, source: &str) -> Result<Value, ParseError> {
+    let mut parser = Parser::new(source_name, source);
+    parser.ensure_lexed()?;
+    let mut items = Vec::new();
+    while parser.raw().kind != TokKind::Eof {
+        if items.len() >= parser.limits.max_collection_len {
+            let span = parser.raw().span();
+            return Err(parser.collection_limit_error(span, "list"));
+        }
+        let col = parser.raw().col;
+        parser.ctx.push(Ctx::Aligned { col });
+        parser.sep_taken = Some(parser.pos);
+        let item = parser.parse_value_inner();
+        parser.ctx.pop();
+        items.push(item?.into_value());
+        if parser.raw().kind == TokKind::Comma {
+            parser.pos += 1;
+        } else {
+            break;
+        }
+    }
+    if parser.raw().kind != TokKind::Eof {
+        let tok = parser.raw();
+        return Err(parser.error_at_span(
+            tok.span(),
+            format!("unexpected token {:?}", parser.tok_text(tok)),
+            vec![",".to_owned(), "end of input".to_owned()],
+        ));
+    }
+    Ok(Value::List(items))
+}
+
+/// Parses comma-separated tuple elements without enclosing `(` `)` (used by `fln::qq::fln_tuple!`).
+#[doc(hidden)]
+pub fn parse_tuple_body(source_name: &str, source: &str) -> Result<Value, ParseError> {
+    let mut parser = Parser::new(source_name, source);
+    parser.ensure_lexed()?;
+    let mut items = Vec::new();
+    let mut had_comma = false;
+    while parser.raw().kind != TokKind::Eof {
+        if items.len() >= parser.limits.max_collection_len {
+            let span = parser.raw().span();
+            return Err(parser.collection_limit_error(span, "tuple"));
+        }
+        let col = parser.raw().col;
+        parser.ctx.push(Ctx::Aligned { col });
+        parser.sep_taken = Some(parser.pos);
+        let item = parser.parse_value_inner();
+        parser.ctx.pop();
+        items.push(item?.into_value());
+        if parser.raw().kind == TokKind::Comma {
+            had_comma = true;
+            parser.pos += 1;
+        } else {
+            break;
+        }
+    }
+    if parser.raw().kind != TokKind::Eof {
+        let tok = parser.raw();
+        return Err(parser.error_at_span(
+            tok.span(),
+            format!("unexpected token {:?}", parser.tok_text(tok)),
+            vec![",".to_owned(), "end of input".to_owned()],
+        ));
+    }
+    if items.is_empty() || (items.len() == 1 && !had_comma) {
+        return Err(parser.error_at_span(
+            Span::new(0, source.len()),
+            "tuples require a trailing comma for 1 element (`x,`) or at least 2 comma-separated elements",
+            vec![",".to_owned()],
+        ));
+    }
+    Ok(Value::Tuple(items))
+}
+
+/// Parses `;`-separated or layout-aligned record fields without enclosing `{` `}` (used by `fln::qq::fln_record!`).
+#[doc(hidden)]
+pub fn parse_record_body(source_name: &str, source: &str) -> Result<Value, ParseError> {
+    let mut parser = Parser::new(source_name, source);
+    parser.ensure_lexed()?;
+    if parser.raw().kind == TokKind::Eof {
+        return Ok(Value::Record(BTreeMap::new()));
+    }
+    let col = parser.raw().col;
+    parser.ctx.push(Ctx::Aligned { col });
+    let fields = parser.parse_record_contents();
+    parser.ctx.pop();
+    let fields = fields?;
+    if parser.raw().kind != TokKind::Eof {
+        let tok = parser.raw();
+        return Err(parser.error_at_span(
+            tok.span(),
+            format!("unexpected token {:?}", parser.tok_text(tok)),
+            vec!["end of input".to_owned()],
+        ));
+    }
+    let mut map = BTreeMap::new();
+    for field in fields {
+        map.insert(field.name.into_inner(), field.value.into_value());
+    }
+    Ok(Value::Record(map))
 }
 
 /// Parses a single-expression FLN document with error recovery, collecting
@@ -279,6 +410,7 @@ enum TokKind {
     Keyword,
     Placeholder,
     Number(NumberKind),
+    Char,
     String(StringStyle),
     Unknown,
     Eof,
@@ -326,6 +458,12 @@ struct ParsedConPath {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexMode {
+    FailFast,
+    Recover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecoveryMode {
     FailFast,
     Recover,
@@ -346,6 +484,7 @@ pub struct Parser<'src> {
     limits: ParseLimits,
     recovery: RecoveryMode,
     errors: Vec<ParseError>,
+    line_index: Option<LineIndex>,
 }
 
 impl<'src> Parser<'src> {
@@ -375,6 +514,7 @@ impl<'src> Parser<'src> {
             limits,
             recovery: RecoveryMode::FailFast,
             errors: Vec::new(),
+            line_index: None,
         }
     }
 
@@ -428,13 +568,17 @@ impl<'src> Parser<'src> {
     pub fn parse_doc_spanned_recover(&mut self) -> ParseOutput {
         self.recovery = RecoveryMode::Recover;
         self.errors.clear();
+        self.ctx.clear();
+        self.sep_taken = None;
+        self.depth = 0;
+        self.nodes = 0;
         if let Err(err) = self.check_input_size() {
             return ParseOutput {
                 value: None,
                 errors: vec![err],
             };
         }
-        let (toks, lex_errors) = tokenize_recover(&self.source_name, self.input, None);
+        let (toks, lex_errors) = tokenize(&self.source_name, self.input, None, LexMode::Recover);
         self.toks = toks;
         self.lexed = true;
         self.pos = 0;
@@ -454,11 +598,12 @@ impl<'src> Parser<'src> {
 
         if value.is_some() && self.raw().kind != TokKind::Eof {
             let tok = self.raw();
-            self.errors.push(self.error_at_span(
+            let err = self.error_at_span(
                 tok.span(),
                 format!("unexpected token {:?}", self.tok_text(tok)),
                 vec!["end of input".to_owned()],
-            ));
+            );
+            self.errors.push(err);
         }
 
         ParseOutput {
@@ -475,6 +620,14 @@ impl<'src> Parser<'src> {
     /// Parses a single FLN [`SpannedValue`] from the current token position.
     pub fn parse_value_spanned(&mut self) -> Result<SpannedValue, ParseError> {
         self.ensure_lexed()?;
+        if self.ctx.is_empty() {
+            let root_col = self.raw().col;
+            self.ctx.push(Ctx::Aligned { col: root_col });
+            self.sep_taken = Some(self.pos);
+            let res = self.parse_value_inner();
+            self.ctx.pop();
+            return res;
+        }
         self.parse_value_inner()
     }
 
@@ -623,6 +776,24 @@ impl<'src> Parser<'src> {
                 self.pos += 1;
                 self.decode_number(tok, kind, false, tok.span())
             }
+            TokKind::Char => {
+                self.bump_node(tok.span())?;
+                self.pos += 1;
+                let raw_tok = self.tok_text(tok);
+                let Some(ch) = decode_char(raw_tok) else {
+                    return Err(self.error_at_span(
+                        tok.span(),
+                        format!("invalid character literal {raw_tok:?}"),
+                        vec!["character literal".to_owned()],
+                    ));
+                };
+                let canonical = format!("'{}'", escape_char(ch));
+                let raw = (raw_tok != canonical).then(|| raw_tok.to_owned());
+                Ok(SpannedValue::new(
+                    SpannedValueKind::Char { value: ch, raw },
+                    tok.span(),
+                ))
+            }
             TokKind::String(style) => {
                 self.bump_node(tok.span())?;
                 self.pos += 1;
@@ -696,7 +867,7 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_paren_contents(&mut self, opener: Tok) -> Result<SpannedValue, ParseError> {
-        let first = self.parse_value_spanned()?;
+        let mut first = self.parse_value_spanned()?;
         if self.raw().kind == TokKind::Comma {
             self.bump_node(opener.span())?;
             if self.limits.max_collection_len == 0 {
@@ -705,10 +876,8 @@ impl<'src> Parser<'src> {
                     self.errors.push(err);
                     self.skip_to_closer(TokKind::RParen);
                     let end = self.expect_closer(TokKind::RParen, ")")?;
-                    return Ok(SpannedValue::new(
-                        SpannedValueKind::Tuple(Vec::new()),
-                        Span::new(opener.start, end),
-                    ));
+                    first.span = Span::new(opener.start, end);
+                    return Ok(first);
                 }
                 return Err(err);
             }
@@ -746,6 +915,25 @@ impl<'src> Parser<'src> {
                         if self.raw().kind == TokKind::RParen {
                             break;
                         }
+                    } else if self.recovery == RecoveryMode::Recover
+                        && self.raw().kind != TokKind::RParen
+                    {
+                        let tok = self.raw();
+                        let err = self.error_at_span(
+                            tok.span(),
+                            format!("expected `,` or `)`, found {:?}", self.tok_text(tok)),
+                            vec![",".to_owned(), ")".to_owned()],
+                        );
+                        self.errors.push(err);
+                        self.skip_to_delim(TokKind::Comma, TokKind::RParen);
+                        if self.raw().kind == TokKind::Comma {
+                            self.pos += 1;
+                            if self.raw().kind == TokKind::RParen {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
                     } else {
                         break;
                     }
@@ -758,7 +946,8 @@ impl<'src> Parser<'src> {
             ))
         } else {
             let end = self.expect_closer(TokKind::RParen, ")")?;
-            Ok(SpannedValue::new(first.kind, Span::new(opener.start, end)))
+            first.span = Span::new(opener.start, end);
+            Ok(first)
         }
     }
 
@@ -821,11 +1010,12 @@ impl<'src> Parser<'src> {
             } else if self.recovery == RecoveryMode::Recover && self.raw().kind != TokKind::RBracket
             {
                 let tok = self.raw();
-                self.errors.push(self.error_at_span(
+                let err = self.error_at_span(
                     tok.span(),
                     format!("expected `,` or `]`, found {:?}", self.tok_text(tok)),
                     vec![",".to_owned(), "]".to_owned()],
-                ));
+                );
+                self.errors.push(err);
                 self.skip_to_delim(TokKind::Comma, TokKind::RBracket);
                 if self.raw().kind == TokKind::Comma {
                     self.pos += 1;
@@ -871,7 +1061,7 @@ impl<'src> Parser<'src> {
 
     fn parse_record_contents(&mut self) -> Result<Vec<SpannedField>, ParseError> {
         let mut fields: Vec<SpannedField> = Vec::new();
-        let mut seen: Option<HashSet<&'src str>> = None;
+        let mut seen: Option<FieldSet<'src>> = None;
         let mut first = true;
         loop {
             if self.raw().kind == TokKind::RBrace {
@@ -948,13 +1138,13 @@ impl<'src> Parser<'src> {
     }
 
     fn push_unique_field(
-        &self,
+        &mut self,
         fields: &mut Vec<SpannedField>,
-        seen: &mut Option<HashSet<&'src str>>,
+        seen: &mut Option<FieldSet<'src>>,
         field: SpannedField,
     ) -> Result<(), ParseError> {
         /// Records with at most this many fields check duplicates linearly to
-        /// avoid allocating a `HashSet` per record.
+        /// avoid allocating a set per record.
         const LINEAR_DUPLICATE_LIMIT: usize = 12;
 
         let name_span = field.name.span();
@@ -965,7 +1155,10 @@ impl<'src> Parser<'src> {
             false
         } else {
             if fields.len() >= LINEAR_DUPLICATE_LIMIT {
+                #[cfg(feature = "std")]
                 let mut set = HashSet::with_capacity(fields.len() * 2);
+                #[cfg(not(feature = "std"))]
+                let mut set = BTreeSet::new();
                 for existing in fields.iter() {
                     let sp = existing.name.span();
                     set.insert(&self.input[sp.start..sp.end]);
@@ -1131,7 +1324,7 @@ impl<'src> Parser<'src> {
     }
 
     fn decode_number(
-        &self,
+        &mut self,
         tok: Tok,
         kind: NumberKind,
         negative: bool,
@@ -1181,7 +1374,7 @@ impl<'src> Parser<'src> {
     }
 
     fn decode_integer(
-        &self,
+        &mut self,
         text: &str,
         suffix: Option<NumSuffix>,
         negative: bool,
@@ -1240,7 +1433,7 @@ impl<'src> Parser<'src> {
     }
 
     fn decode_float(
-        &self,
+        &mut self,
         text: &str,
         suffix: Option<NumSuffix>,
         negative: bool,
@@ -1299,7 +1492,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn check_input_size(&self) -> Result<(), ParseError> {
+    fn check_input_size(&mut self) -> Result<(), ParseError> {
         if self.input.len() > self.limits.max_input_size {
             return Err(self.error_at_span(
                 Span::new(0, 0),
@@ -1342,7 +1535,7 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
-    fn collection_limit_error(&self, span: Span, kind: &str) -> ParseError {
+    fn collection_limit_error(&mut self, span: Span, kind: &str) -> ParseError {
         self.error_at_span(
             span,
             format!(
@@ -1357,7 +1550,7 @@ impl<'src> Parser<'src> {
     fn ensure_lexed(&mut self) -> Result<(), ParseError> {
         if !self.lexed {
             self.check_input_size()?;
-            let (toks, errors) = tokenize_recover(&self.source_name, self.input, None);
+            let (toks, errors) = tokenize(&self.source_name, self.input, None, LexMode::FailFast);
             if let Some(first) = errors.into_iter().next() {
                 return Err(first);
             }
@@ -1403,6 +1596,7 @@ impl<'src> Parser<'src> {
                 | TokKind::True
                 | TokKind::False
                 | TokKind::Number(_)
+                | TokKind::Char
                 | TokKind::String(_)
                 | TokKind::Con
         )
@@ -1458,12 +1652,23 @@ impl<'src> Parser<'src> {
     }
 
     fn error_at_span(
-        &self,
+        &mut self,
         span: Span,
         message: impl Into<String>,
         expected: Vec<String>,
     ) -> ParseError {
-        make_error(&self.source_name, self.input, span, message, expected)
+        let index = self
+            .line_index
+            .get_or_insert_with(|| LineIndex::new(self.input));
+        let lc = index.line_col(self.input, span.start);
+        make_error_at(
+            &self.source_name,
+            span,
+            lc.line,
+            lc.column,
+            message,
+            expected,
+        )
     }
 }
 
@@ -1536,23 +1741,105 @@ fn record_comment(
     }
 }
 
-fn tokenize_recover(
+struct LexCursor<'a> {
+    source_name: &'a str,
+    input: &'a str,
+    line: usize,
+    col: u32,
+    line_has_token: bool,
+}
+
+fn lex_block_comment(
+    cur: &mut LexCursor<'_>,
+    pos: usize,
+    comments: Option<&mut Vec<Comment>>,
+    errors: &mut Vec<ParseError>,
+) -> usize {
+    let start_line = cur.line;
+    let start_col = cur.col;
+    let len = cur.input.len();
+    let end = scan_block_comment_recover(cur.input, pos, |err| {
+        let (err_line, err_col) = offset_line_col(cur.input, pos, start_line, start_col, err.start);
+        errors.push(make_error_at(
+            cur.source_name,
+            Span::new(err.start, (err.start + 2).min(len)),
+            err_line,
+            err_col,
+            err.to_string(),
+            vec!["*/".to_owned()],
+        ));
+    });
+    record_comment(comments, CommentKind::Block, pos, end);
+    advance_line_col(
+        &cur.input[pos..end],
+        &mut cur.line,
+        &mut cur.col,
+        &mut cur.line_has_token,
+        true,
+    );
+    end
+}
+
+fn lex_value_token(
+    cur: &mut LexCursor<'_>,
+    pos: usize,
+    line_indent: &mut u32,
+    toks: &mut Vec<Tok>,
+    errors: &mut Vec<ParseError>,
+) -> usize {
+    let tok_col = cur.col;
+    let is_line_start = !cur.line_has_token;
+    if is_line_start {
+        *line_indent = tok_col;
+    }
+    let (end, kind, ascii_single_line) =
+        scan_token_recover(cur.source_name, cur.input, pos, cur.line, tok_col, errors);
+    toks.push(Tok {
+        kind,
+        start: pos,
+        end,
+        col: tok_col,
+        line_start: is_line_start,
+        line_indent: *line_indent,
+    });
+    cur.line_has_token = true;
+    if ascii_single_line {
+        let delta = u32::try_from(end - pos).unwrap_or(u32::MAX);
+        cur.col = cur.col.saturating_add(delta);
+    } else {
+        advance_line_col(
+            &cur.input[pos..end],
+            &mut cur.line,
+            &mut cur.col,
+            &mut cur.line_has_token,
+            false,
+        );
+    }
+    end
+}
+
+fn tokenize(
     source_name: &str,
     input: &str,
     mut comments: Option<&mut Vec<Comment>>,
+    mode: LexMode,
 ) -> (Vec<Tok>, Vec<ParseError>) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut pos = 0_usize;
-    let mut col = 0_u32;
-    let mut line_has_token = false;
+    let mut cur = LexCursor {
+        source_name,
+        input,
+        line: 1,
+        col: 0,
+        line_has_token: false,
+    };
     let mut line_indent = 0_u32;
     let mut toks = Vec::with_capacity(len / 4 + 1);
     let mut errors = Vec::new();
 
     while pos < len {
-        let b = bytes[pos];
-        match b {
+        match bytes[pos] {
             b' ' => {
                 let start = pos;
                 pos += 1;
@@ -1560,74 +1847,56 @@ fn tokenize_recover(
                     pos += 1;
                 }
                 let delta = u32::try_from(pos - start).unwrap_or(u32::MAX);
-                col = col.saturating_add(delta);
+                cur.col = cur.col.saturating_add(delta);
             }
             b'\t' => {
-                errors.push(make_error(
+                errors.push(make_error_at(
                     source_name,
-                    input,
                     Span::new(pos, pos + 1),
+                    cur.line,
+                    usize::try_from(cur.col)
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(1),
                     "tab character: FLN layout is indented with spaces",
                     vec!["space".to_owned()],
                 ));
+                if mode == LexMode::FailFast {
+                    break;
+                }
                 pos += 1;
-                col = col.saturating_add(1);
+                cur.col = cur.col.saturating_add(1);
             }
             b'\n' => {
                 pos += 1;
-                col = 0;
-                line_has_token = false;
+                cur.line += 1;
+                cur.col = 0;
+                cur.line_has_token = false;
             }
             b'\r' if bytes.get(pos + 1) == Some(&b'\n') => {
                 pos += 2;
-                col = 0;
-                line_has_token = false;
+                cur.line += 1;
+                cur.col = 0;
+                cur.line_has_token = false;
             }
             b'/' if bytes.get(pos + 1) == Some(&b'/') => {
                 let (end, kind) = scan_line_comment(input, pos).expect("starts with //");
                 record_comment(comments.as_deref_mut(), kind, pos, end);
-                advance_col_single_line(&input[pos..end], &mut col);
+                advance_col_single_line(&input[pos..end], &mut cur.col);
                 pos = end;
             }
             b'/' if bytes.get(pos + 1) == Some(&b'*') => {
-                let end = scan_block_comment_recover(input, pos, |err| {
-                    errors.push(make_error(
-                        source_name,
-                        input,
-                        Span::new(err.start, (err.start + 2).min(len)),
-                        err.to_string(),
-                        vec!["*/".to_owned()],
-                    ));
-                });
-                record_comment(comments.as_deref_mut(), CommentKind::Block, pos, end);
-                advance_col(&input[pos..end], &mut col, &mut line_has_token, true);
-                pos = end;
+                let err_before = errors.len();
+                pos = lex_block_comment(&mut cur, pos, comments.as_deref_mut(), &mut errors);
+                if mode == LexMode::FailFast && errors.len() > err_before {
+                    break;
+                }
             }
             _ => {
-                let start = pos;
-                let tok_col = col;
-                let is_line_start = !line_has_token;
-                if is_line_start {
-                    line_indent = tok_col;
+                let err_before = errors.len();
+                pos = lex_value_token(&mut cur, pos, &mut line_indent, &mut toks, &mut errors);
+                if mode == LexMode::FailFast && errors.len() > err_before {
+                    break;
                 }
-                let (end, kind, ascii_single_line) =
-                    scan_token_recover(source_name, input, start, &mut errors);
-                toks.push(Tok {
-                    kind,
-                    start,
-                    end,
-                    col: tok_col,
-                    line_start: is_line_start,
-                    line_indent,
-                });
-                line_has_token = true;
-                if ascii_single_line {
-                    let delta = u32::try_from(end - start).unwrap_or(u32::MAX);
-                    col = col.saturating_add(delta);
-                } else {
-                    advance_col(&input[start..end], &mut col, &mut line_has_token, false);
-                }
-                pos = end;
             }
         }
     }
@@ -1636,11 +1905,58 @@ fn tokenize_recover(
         kind: TokKind::Eof,
         start: len,
         end: len,
-        col,
-        line_start: !line_has_token,
-        line_indent: if line_has_token { line_indent } else { col },
+        col: cur.col,
+        line_start: !cur.line_has_token,
+        line_indent: if cur.line_has_token {
+            line_indent
+        } else {
+            cur.col
+        },
     });
     (toks, errors)
+}
+
+fn scan_char_or_error(
+    source_name: &str,
+    input: &str,
+    start: usize,
+    tok_line: usize,
+    tok_col: u32,
+    errors: &mut Vec<ParseError>,
+) -> (usize, TokKind, bool) {
+    if let Some(end) = scan_char_recover(input, start, |err| {
+        let (err_line, err_col) = offset_line_col(input, start, tok_line, tok_col, err.start);
+        errors.push(make_error_at(
+            source_name,
+            Span::new(err.start, err.end),
+            err_line,
+            err_col,
+            err.to_string(),
+            vec!["valid character escape".to_owned()],
+        ));
+    }) {
+        (end, TokKind::Char, false)
+    } else {
+        let end = start + 1;
+        errors.push(make_error_at(
+            source_name,
+            Span::new(start, end),
+            tok_line,
+            usize::try_from(tok_col)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1),
+            "invalid or unclosed character literal",
+            vec!["character literal".to_owned()],
+        ));
+        (end, TokKind::Unknown, true)
+    }
+}
+
+fn scan_string_outcome(outcome: StringScanOutcome) -> (usize, TokKind, bool) {
+    match outcome {
+        StringScanOutcome::Closed { end, style } => (end, TokKind::String(style), false),
+        StringScanOutcome::Hole { end } => (end, TokKind::String(StringStyle::Standard), false),
+    }
 }
 
 #[inline]
@@ -1648,11 +1964,12 @@ fn scan_token_recover(
     source_name: &str,
     input: &str,
     start: usize,
+    tok_line: usize,
+    tok_col: u32,
     errors: &mut Vec<ParseError>,
 ) -> (usize, TokKind, bool) {
     let bytes = input.as_bytes();
-    let b = bytes[start];
-    match b {
+    match bytes[start] {
         b'(' => (start + 1, TokKind::LParen, true),
         b')' => (start + 1, TokKind::RParen, true),
         b'[' => (start + 1, TokKind::LBracket, true),
@@ -1665,10 +1982,13 @@ fn scan_token_recover(
         b'-' => (start + 1, TokKind::Minus, true),
         b'.' if bytes.get(start + 1).is_some_and(u8::is_ascii_digit) => {
             let scanned = scan_number_recover(input, start, |err| {
-                errors.push(make_error(
+                let (err_line, err_col) =
+                    offset_line_col(input, start, tok_line, tok_col, err.start);
+                errors.push(make_error_at(
                     source_name,
-                    input,
                     Span::new(err.start, err.end),
+                    err_line,
+                    err_col,
                     err.to_string(),
                     vec!["number with leading 0".to_owned()],
                 ));
@@ -1678,49 +1998,50 @@ fn scan_token_recover(
         b'.' => (start + 1, TokKind::Dot, true),
         b'0'..=b'9' => {
             let scanned = scan_number_recover(input, start, |err| {
-                errors.push(make_error(
+                let (err_line, err_col) =
+                    offset_line_col(input, start, tok_line, tok_col, err.start);
+                errors.push(make_error_at(
                     source_name,
-                    input,
                     Span::new(err.start, err.end),
+                    err_line,
+                    err_col,
                     err.to_string(),
                     vec!["valid numeric literal".to_owned()],
                 ));
             });
             (scanned.end, TokKind::Number(scanned.kind), true)
         }
-        b'"' => {
-            let outcome = scan_string_recover(input, start, InterpolationMode::Reject, |err| {
-                errors.push(make_error(
+        b'\'' => scan_char_or_error(source_name, input, start, tok_line, tok_col, errors),
+        b'"' => scan_string_outcome(scan_string_recover(
+            input,
+            start,
+            InterpolationMode::Reject,
+            |err| {
+                let (err_line, err_col) =
+                    offset_line_col(input, start, tok_line, tok_col, err.start);
+                errors.push(make_error_at(
                     source_name,
-                    input,
                     Span::new(err.start, err.end),
+                    err_line,
+                    err_col,
                     err.to_string(),
                     vec!["valid string literal".to_owned()],
                 ));
-            });
-            match outcome {
-                StringScanOutcome::Closed { end, style } => (end, TokKind::String(style), false),
-                StringScanOutcome::Hole { end } => {
-                    (end, TokKind::String(StringStyle::Standard), false)
-                }
-            }
-        }
+            },
+        )),
         b'r' if raw_string_hashes(input, start).is_some() => {
-            let outcome = scan_raw_string_recover(input, start, |err| {
-                errors.push(make_error(
+            scan_string_outcome(scan_raw_string_recover(input, start, |err| {
+                let (err_line, err_col) =
+                    offset_line_col(input, start, tok_line, tok_col, err.start);
+                errors.push(make_error_at(
                     source_name,
-                    input,
                     Span::new(err.start, err.end),
+                    err_line,
+                    err_col,
                     err.to_string(),
                     vec!["closing raw string delimiter".to_owned()],
                 ));
-            });
-            match outcome {
-                StringScanOutcome::Closed { end, style } => (end, TokKind::String(style), false),
-                StringScanOutcome::Hole { end } => {
-                    (end, TokKind::String(StringStyle::Standard), false)
-                }
-            }
+            }))
         }
         b'a'..=b'z' | b'A'..=b'Z' | b'_' => scan_ascii_word(input, start),
         _ => {
@@ -1729,10 +2050,13 @@ fn scan_token_recover(
                 .next()
                 .expect("start is within input");
             let end = start + ch.len_utf8();
-            errors.push(make_error(
+            errors.push(make_error_at(
                 source_name,
-                input,
                 Span::new(start, end),
+                tok_line,
+                usize::try_from(tok_col)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(1),
                 format!("unexpected character {ch:?}"),
                 vec!["FLN token".to_owned()],
             ));
@@ -1781,11 +2105,24 @@ fn advance_col_single_line(slice: &str, col: &mut u32) {
 }
 
 #[inline]
-fn advance_col(slice: &str, col: &mut u32, line_has_token: &mut bool, is_trivia: bool) {
+fn advance_line_col(
+    slice: &str,
+    line: &mut usize,
+    col: &mut u32,
+    line_has_token: &mut bool,
+    is_trivia: bool,
+) {
     if !slice.as_bytes().contains(&b'\n') {
         advance_col_single_line(slice, col);
         return;
     }
+    let mut newlines = 0_usize;
+    for &b in slice.as_bytes() {
+        if b == b'\n' {
+            newlines += 1;
+        }
+    }
+    *line += newlines;
     if let Some((_, tail)) = slice.rsplit_once('\n') {
         let delta = if tail.is_ascii() {
             u32::try_from(tail.len()).unwrap_or(u32::MAX)
@@ -1797,14 +2134,37 @@ fn advance_col(slice: &str, col: &mut u32, line_has_token: &mut bool, is_trivia:
     }
 }
 
-fn make_error(
-    source_name: &str,
+fn offset_line_col(
     input: &str,
+    tok_start: usize,
+    tok_line: usize,
+    tok_col: u32,
+    offset: usize,
+) -> (usize, usize) {
+    let target = offset.clamp(tok_start, input.len());
+    let mut line = tok_line;
+    let mut col = usize::try_from(tok_col)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    for ch in input[tok_start..target].chars() {
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+fn make_error_at(
+    source_name: &str,
     span: Span,
+    line: usize,
+    column: usize,
     message: impl Into<String>,
     expected: Vec<String>,
 ) -> ParseError {
-    let (line, column) = line_and_column(input, span.start);
     ParseError {
         source_name: source_name.to_owned(),
         span,
@@ -1813,19 +2173,4 @@ fn make_error(
         message: message.into(),
         expected,
     }
-}
-
-fn line_and_column(input: &str, offset: usize) -> (usize, usize) {
-    let prefix = &input[..offset.min(input.len())];
-    let mut line = 1_usize;
-    let mut column = 1_usize;
-    for ch in prefix.chars() {
-        if ch == '\n' {
-            line += 1;
-            column = 1;
-        } else {
-            column += 1;
-        }
-    }
-    (line, column)
 }

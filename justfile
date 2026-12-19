@@ -1,3 +1,5 @@
+set windows-shell := ["bash", "-cu"]
+
 # Show available recipes
 [private]
 default:
@@ -20,6 +22,12 @@ feature-check:
     cargo clippy -p fln --all-targets --no-default-features -- -D warnings
     for feature in macros uuid chrono serde; do cargo clippy -p fln --all-targets --no-default-features --features "$feature" -- -D warnings || exit $?; done
 
+# Verify #![no_std] + alloc compatibility on lower crates
+no-std:
+    cargo clippy -p fln-literals --lib -- -D warnings
+    cargo clippy -p fln-ast --lib --no-default-features -- -D warnings
+    cargo clippy -p fln-ast --lib --no-default-features --features serde -- -D warnings
+
 # Run all tests across the workspace
 unit:
     cargo test --workspace --all-features
@@ -37,10 +45,16 @@ doc:
 wasm:
     cargo check -p fln-literals --target wasm32-unknown-unknown
     cargo check -p fln-literals --target wasm32-wasip2
+    cargo check -p fln-ast --no-default-features --target wasm32-unknown-unknown
     cargo check -p fln-ast --target wasm32-unknown-unknown
     cargo check -p fln-ast --features serde --target wasm32-unknown-unknown
     cargo check -p fln --no-default-features --target wasm32-unknown-unknown
+    cargo check -p fln --no-default-features --features macros --target wasm32-unknown-unknown
     cargo check -p fln --no-default-features --features serde --target wasm32-unknown-unknown
+
+# Inspect files packaged into each publishable crate tarball
+package-check:
+    for crate in fln-literals fln-ast fln-macros fln fln-cli; do echo "=== $crate ===" && cargo package -p "$crate" --list --allow-dirty || exit $?; done
 
 # Run literal and AST parsing benchmarks
 bench:
@@ -59,4 +73,4 @@ fuzz TARGET TIME="30":
 test: unit feature-test
 
 # Full CI check suite
-check: lint test doc
+check: lint no-std test doc
