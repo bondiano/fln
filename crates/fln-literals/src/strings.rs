@@ -234,6 +234,13 @@ fn find_raw_string_close(src: &str, body_start: usize, hashes: usize) -> Option<
     }
 }
 
+#[inline]
+fn next_char_end(src: &str, start: usize) -> usize {
+    src.get(start..)
+        .and_then(|tail| tail.chars().next())
+        .map_or_else(|| src.len().min(start), |ch| start + ch.len_utf8())
+}
+
 /// Scans a Flick raw string literal (`r"..."`, `r#"..."#`, ...) starting at
 /// `start` with error recovery.
 ///
@@ -247,13 +254,14 @@ pub fn scan_raw_string_recover(
     mut on_error: impl FnMut(StringError),
 ) -> StringScanOutcome {
     let Some(hashes) = raw_string_hashes(src, start) else {
+        let end = next_char_end(src, start);
         on_error(StringError {
             start,
-            end: (start + 1).min(src.len()),
+            end,
             kind: StringErrorKind::Unterminated,
         });
         return StringScanOutcome::Closed {
-            end: (start + 1).min(src.len()),
+            end,
             style: StringStyle::Standard,
         };
     };
@@ -309,7 +317,7 @@ pub fn scan_string_recover(
 ) -> StringScanOutcome {
     let bytes = src.as_bytes();
     if bytes.get(start) != Some(&b'"') {
-        let end = (start + 1).min(src.len());
+        let end = next_char_end(src, start);
         on_error(StringError {
             start,
             end,
@@ -370,7 +378,7 @@ pub fn scan_string_continuation_recover(
     mut on_error: impl FnMut(StringError),
 ) -> StringScanOutcome {
     if src.as_bytes().get(start) != Some(&b'}') {
-        let end = (start + 1).min(src.len());
+        let end = next_char_end(src, start);
         on_error(StringError {
             start,
             end,
@@ -947,6 +955,9 @@ fn push_unescaped_mapped(body: &str, base: usize, out: &mut String, units: &mut 
                     out.push_str("\\u");
                 }
             }
+            b'\n' => {
+                out.push('\\');
+            }
             b if b < 0x80 => {
                 i += 1;
                 out.push(b as char);
@@ -1019,6 +1030,9 @@ pub fn unescape_str(body: &str) -> String {
                     }
                     None => out.push_str("\\u"),
                 }
+            }
+            b'\n' => {
+                out.push('\\');
             }
             b if b < 0x80 => {
                 out.push(b as char);
@@ -1406,5 +1420,33 @@ mod tests {
         assert!(escaped_all.contains("\\u{80}"));
         assert!(escaped_all.contains("\\u{9F}"));
         assert!(!escaped_all.contains("\\u{A0}"));
+    }
+
+    #[test]
+    fn fuzz_regressions_utf8_boundaries_and_mapped_parity() {
+        let non_ascii = "ȧ'";
+        for outcome in [
+            scan_string_recover(non_ascii, 0, InterpolationMode::Reject, |err| {
+                assert!(non_ascii.is_char_boundary(err.end));
+            }),
+            scan_raw_string_recover(non_ascii, 0, |err| {
+                assert!(non_ascii.is_char_boundary(err.end));
+            }),
+            scan_string_continuation_recover(non_ascii, 0, |err| {
+                assert!(non_ascii.is_char_boundary(err.end));
+            }),
+        ] {
+            let StringScanOutcome::Closed { end, .. } = outcome else {
+                panic!("expected closed outcome");
+            };
+            assert!(non_ascii.is_char_boundary(end));
+            assert_eq!(&non_ascii[..end], "ȧ");
+        }
+
+        let dangling_slash_ml = "\"\"\"\nfoo\\\nbar\n\"\"\"";
+        assert_eq!(
+            decode_string_mapped(dangling_slash_ml).text,
+            decode_string(dangling_slash_ml),
+        );
     }
 }
