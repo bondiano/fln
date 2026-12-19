@@ -11,8 +11,15 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 
-use fln_literals::{escape_string, is_valid_con, is_valid_record_field};
+use fln_literals::{
+    InterpolationMode, NumSuffix, NumberKind, StringScanOutcome, StringStyle, decode_string,
+    escape_string, float32_value, is_valid_con, is_valid_record_field, number_value, scan_number,
+    scan_raw_string, scan_string, unsigned_integer_value,
+};
 
+use crate::bigint::BigInt;
+use crate::float::Float;
+use crate::parser::fits_int_suffix;
 use crate::spanned::{SpannedConstructor, SpannedValue, SpannedValueKind};
 use crate::value::{Constructor, Value};
 
@@ -58,6 +65,18 @@ pub enum RenderError {
     /// A constructor name or module path segment is not a valid uppercase
     /// FLN/Flick constructor identifier.
     InvalidConstructorName(String),
+    /// A tuple had zero elements (empty tuples must be represented as `Value::Unit`).
+    EmptyTuple,
+    /// A spanned numeric literal carried an incompatible or out-of-range Flick type suffix.
+    InvalidNumberSuffix {
+        /// Stringified numeric value.
+        value: String,
+        /// Incompatible or out-of-range numeric suffix.
+        suffix: NumSuffix,
+    },
+    /// A spanned literal carried a preserved raw source token that is invalid or
+    /// inconsistent with its decoded value.
+    InvalidRawLiteral(String),
 }
 
 impl fmt::Display for RenderError {
@@ -80,6 +99,18 @@ impl fmt::Display for RenderError {
             Self::InvalidConstructorName(name) => write!(
                 f,
                 "constructor segment `{name}` is not a valid FLN/Flick uppercase identifier"
+            ),
+            Self::EmptyTuple => {
+                f.write_str("cannot render empty tuple as FLN/Flick literal; use `Value::Unit`")
+            }
+            Self::InvalidNumberSuffix { value, suffix } => write!(
+                f,
+                "literal `{value}` is not valid for numeric suffix `{}`",
+                suffix.as_str()
+            ),
+            Self::InvalidRawLiteral(raw) => write!(
+                f,
+                "preserved raw literal {raw:?} is invalid or does not match its AST value"
             ),
         }
     }
@@ -267,7 +298,16 @@ pub fn validate_renderable(value: &Value, mode: RenderMode) -> Result<(), Render
                 Err(RenderError::NonFiniteFloat)
             }
         }
-        Value::Tuple(items) | Value::List(items) => {
+        Value::Tuple(items) => {
+            if items.is_empty() {
+                return Err(RenderError::EmptyTuple);
+            }
+            for item in items {
+                validate_renderable(item, mode)?;
+            }
+            Ok(())
+        }
+        Value::List(items) => {
             for item in items {
                 validate_renderable(item, mode)?;
             }
@@ -312,27 +352,65 @@ pub fn validate_spanned_renderable(
     mode: RenderMode,
 ) -> Result<(), RenderError> {
     match &value.kind {
-        SpannedValueKind::Unit
-        | SpannedValueKind::Bool(_)
-        | SpannedValueKind::BigInt(_)
-        | SpannedValueKind::String(_) => Ok(()),
-        SpannedValueKind::Int { value, .. } => {
+        SpannedValueKind::Unit | SpannedValueKind::Bool(_) => Ok(()),
+        SpannedValueKind::Int { value, suffix, raw } => {
+            if let Some(suf) = *suffix
+                && !fits_int_suffix(*value, suf)
+            {
+                return Err(RenderError::InvalidNumberSuffix {
+                    value: value.to_string(),
+                    suffix: suf,
+                });
+            }
             if mode == RenderMode::StrictFlick
                 && !(i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(value)
             {
-                Err(RenderError::IntOutOfFlickRange(*value))
-            } else {
-                Ok(())
+                return Err(RenderError::IntOutOfFlickRange(*value));
             }
-        }
-        SpannedValueKind::Float { value, .. } => {
-            if value.is_finite() {
-                Ok(())
-            } else {
-                Err(RenderError::NonFiniteFloat)
+            if let Some(raw_str) = raw {
+                validate_raw_int(raw_str, *value, *suffix)?;
             }
+            Ok(())
         }
-        SpannedValueKind::Tuple(items) | SpannedValueKind::List(items) => {
+        SpannedValueKind::BigInt { value, raw } => {
+            if let Some(raw_str) = raw {
+                validate_raw_bigint(raw_str, value)?;
+            }
+            Ok(())
+        }
+        SpannedValueKind::Float { value, suffix, raw } => {
+            if !value.is_finite() {
+                return Err(RenderError::NonFiniteFloat);
+            }
+            if let Some(suf) = *suffix
+                && !suf.is_fractional()
+            {
+                return Err(RenderError::InvalidNumberSuffix {
+                    value: value.to_string(),
+                    suffix: suf,
+                });
+            }
+            if let Some(raw_str) = raw {
+                validate_raw_float(raw_str, *value, *suffix)?;
+            }
+            Ok(())
+        }
+        SpannedValueKind::String { value, style, raw } => {
+            if let Some(raw_str) = raw {
+                validate_raw_string(raw_str, value, *style)?;
+            }
+            Ok(())
+        }
+        SpannedValueKind::Tuple(items) => {
+            if items.is_empty() {
+                return Err(RenderError::EmptyTuple);
+            }
+            for item in items {
+                validate_spanned_renderable(item, mode)?;
+            }
+            Ok(())
+        }
+        SpannedValueKind::List(items) => {
             for item in items {
                 validate_spanned_renderable(item, mode)?;
             }
@@ -529,22 +607,15 @@ pub fn pretty_value(value: &Value) -> Doc {
 }
 
 /// Converts a [`SpannedValue`] into a pretty-printable [`Doc`], preserving
-/// source record field order and explicit numeric suffixes.
+/// source record field order, literal styles, and explicit numeric suffixes.
 pub fn pretty_spanned_value(value: &SpannedValue) -> Doc {
     match &value.kind {
-        SpannedValueKind::Unit => Doc::text("()"),
-        SpannedValueKind::Bool(true) => Doc::text("true"),
-        SpannedValueKind::Bool(false) => Doc::text("false"),
-        SpannedValueKind::Int { value, suffix } => match suffix {
-            Some(suf) => Doc::text(format!("{value}{}", suf.as_str())),
-            None => Doc::text(value.to_string()),
-        },
-        SpannedValueKind::BigInt(big) => Doc::text(format!("{big}n")),
-        SpannedValueKind::Float { value, suffix } => match suffix {
-            Some(suf) => Doc::text(format!("{value}{}", suf.as_str())),
-            None => Doc::text(value.to_string()),
-        },
-        SpannedValueKind::String(text) => Doc::text(format!("\"{}\"", escape_string(text))),
+        SpannedValueKind::Unit
+        | SpannedValueKind::Bool(_)
+        | SpannedValueKind::Int { .. }
+        | SpannedValueKind::BigInt { .. }
+        | SpannedValueKind::Float { .. }
+        | SpannedValueKind::String { .. } => spanned_leaf_doc(&value.kind),
         SpannedValueKind::List(items) => {
             if items.is_empty() {
                 Doc::text("[]")
@@ -661,10 +732,362 @@ fn is_huggable_value(value: &Value) -> bool {
     }
 }
 
+pub(crate) fn spanned_leaf_doc(kind: &SpannedValueKind) -> Doc {
+    match kind {
+        SpannedValueKind::Unit => Doc::text("()"),
+        SpannedValueKind::Bool(true) => Doc::text("true"),
+        SpannedValueKind::Bool(false) => Doc::text("false"),
+        SpannedValueKind::Int { value, suffix, raw } => {
+            if let Some(raw_str) = raw {
+                Doc::text(raw_str.clone())
+            } else if let Some(suf) = suffix {
+                Doc::text(format!("{value}{}", suf.as_str()))
+            } else {
+                Doc::text(value.to_string())
+            }
+        }
+        SpannedValueKind::BigInt { value, raw } => {
+            if let Some(raw_str) = raw {
+                Doc::text(raw_str.clone())
+            } else {
+                Doc::text(format!("{value}n"))
+            }
+        }
+        SpannedValueKind::Float { value, suffix, raw } => {
+            if let Some(raw_str) = raw {
+                Doc::text(raw_str.clone())
+            } else if let Some(suf) = suffix {
+                Doc::text(format!("{value}{}", suf.as_str()))
+            } else {
+                Doc::text(value.to_string())
+            }
+        }
+        SpannedValueKind::String { value, style, raw } => {
+            spanned_string_doc(value, *style, raw.as_deref())
+        }
+        SpannedValueKind::Tuple(_)
+        | SpannedValueKind::List(_)
+        | SpannedValueKind::Record(_)
+        | SpannedValueKind::Constructor(_) => Doc::Empty,
+    }
+}
+
+fn spanned_string_doc(value: &str, style: StringStyle, raw: Option<&str>) -> Doc {
+    match style {
+        StringStyle::Standard => Doc::text(format!("\"{}\"", escape_string(value))),
+        StringStyle::Raw { hashes } => {
+            if let Some(raw_str) = raw
+                && raw_str.starts_with('r')
+            {
+                let normalized =
+                    if raw_str.as_bytes().contains(&b'\r') && !raw_str.contains("\r\r\n") {
+                        raw_str.replace("\r\n", "\n")
+                    } else {
+                        raw_str.to_owned()
+                    };
+                return Doc::text(normalized);
+            }
+            if value.contains("\r\n") {
+                return Doc::text(format!("\"{}\"", escape_string(value)));
+            }
+            let needed = hashes.max(min_raw_hashes(value));
+            let pounds = "#".repeat(needed);
+            Doc::text(format!("r{pounds}\"{value}\"{pounds}"))
+        }
+        StringStyle::Multiline => {
+            if let Some(raw_str) = raw
+                && let Some(doc) = format_multiline_raw_doc(raw_str)
+            {
+                return doc;
+            }
+            format_multiline_value_doc(value)
+        }
+    }
+}
+
+fn min_raw_hashes(value: &str) -> usize {
+    let mut hashes = 0_usize;
+    loop {
+        let mut closer = String::with_capacity(1 + hashes);
+        closer.push('"');
+        for _ in 0..hashes {
+            closer.push('#');
+        }
+        if !value.contains(&closer) {
+            return hashes;
+        }
+        hashes += 1;
+    }
+}
+
+fn format_multiline_raw_doc(raw_token: &str) -> Option<Doc> {
+    let rest = raw_token.strip_prefix("\"\"\"")?;
+    let body = rest.strip_suffix("\"\"\"")?;
+    let body = body
+        .strip_prefix("\r\n")
+        .or_else(|| body.strip_prefix('\n'))?;
+    let mut lines: Vec<&str> = split_crlf_or_lf(body);
+    let is_blank = |s: &str| s.bytes().all(|b| b == b' ');
+    let indent_of = |s: &str| s.bytes().take_while(|&b| b == b' ').count();
+    let closing = match lines.last() {
+        Some(&last) if is_blank(last) => {
+            let width = last.len();
+            lines.pop();
+            Some(width)
+        }
+        _ => None,
+    };
+    let indent = lines
+        .iter()
+        .filter(|l| !is_blank(l))
+        .map(|l| indent_of(l))
+        .chain(closing)
+        .min()
+        .unwrap_or(0);
+    let mut inner = Vec::with_capacity(lines.len() * 2 + 2);
+    for line in lines {
+        inner.push(Doc::HardLine);
+        if !is_blank(line) {
+            let trimmed = &line[indent..];
+            if trimmed.ends_with('\r') {
+                let prefix = trimmed.trim_end_matches('\r');
+                let cr_count = trimmed.len() - prefix.len();
+                let mut escaped = String::with_capacity(prefix.len() + cr_count * 2);
+                escaped.push_str(prefix);
+                for _ in 0..cr_count {
+                    escaped.push_str("\\r");
+                }
+                inner.push(Doc::text(escaped));
+            } else {
+                inner.push(Doc::text(trimmed));
+            }
+        }
+    }
+    inner.push(Doc::HardLine);
+    inner.push(Doc::text("\"\"\""));
+    Some(Doc::concat(vec![
+        Doc::text("\"\"\""),
+        Doc::nest(INDENT_WIDTH, Doc::concat(inner)),
+    ]))
+}
+
+fn split_crlf_or_lf(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0_usize;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            lines.push(&body[start..i]);
+            i += 2;
+            start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(&body[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    lines.push(&body[start..]);
+    lines
+}
+
+fn format_multiline_value_doc(value: &str) -> Doc {
+    if value.is_empty() {
+        return Doc::concat(vec![
+            Doc::text("\"\"\""),
+            Doc::nest(
+                INDENT_WIDTH,
+                Doc::concat(vec![Doc::HardLine, Doc::text("\"\"\"")]),
+            ),
+        ]);
+    }
+    let lines: Vec<&str> = value.split('\n').collect();
+    let mut inner = Vec::with_capacity(lines.len() * 2 + 2);
+    for line in lines {
+        inner.push(Doc::HardLine);
+        if !line.is_empty() {
+            inner.push(Doc::text(escape_multiline_line(line)));
+        }
+    }
+    inner.push(Doc::HardLine);
+    inner.push(Doc::text("\"\"\""));
+    Doc::concat(vec![
+        Doc::text("\"\"\""),
+        Doc::nest(INDENT_WIDTH, Doc::concat(inner)),
+    ])
+}
+
+fn escape_multiline_line(line: &str) -> String {
+    if line.bytes().all(|b| b == b' ') {
+        let mut out = String::with_capacity(line.len() + 6);
+        out.push_str(&line[..line.len() - 1]);
+        out.push_str("\\u{20}");
+        return out;
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut quote_run = 0_usize;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            quote_run += 1;
+            if quote_run == 3 {
+                out.push_str("\\\"");
+                quote_run = 0;
+            } else {
+                out.push('"');
+            }
+            continue;
+        }
+        quote_run = 0;
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => {
+                if chars.peek().is_some_and(char::is_ascii_digit) {
+                    out.push_str("\\u{0}");
+                } else {
+                    out.push_str("\\0");
+                }
+            }
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:X}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn validate_raw_int(
+    raw: &str,
+    expected: i128,
+    suffix: Option<NumSuffix>,
+) -> Result<(), RenderError> {
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(tail) => (true, tail),
+        None => (false, raw),
+    };
+    let Ok(scanned) = scan_number(rest, 0) else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    if scanned.end != rest.len() {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    let NumberKind::Integer {
+        suffix: raw_suffix, ..
+    } = scanned.kind
+    else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    if raw_suffix != suffix || (negative && raw_suffix.is_some_and(NumSuffix::is_unsigned)) {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    let Some(mag) = unsigned_integer_value(rest) else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    let decoded = if negative {
+        if mag == i128::MIN.unsigned_abs() {
+            i128::MIN
+        } else if let Ok(pos) = i128::try_from(mag) {
+            -pos
+        } else {
+            return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+        }
+    } else if let Ok(pos) = i128::try_from(mag) {
+        pos
+    } else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    if decoded != expected {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_raw_bigint(raw: &str, expected: &BigInt) -> Result<(), RenderError> {
+    let rest = raw.strip_prefix('-').unwrap_or(raw);
+    let Ok(scanned) = scan_number(rest, 0) else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    if scanned.end != rest.len() || !matches!(scanned.kind, NumberKind::BigInt { .. }) {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    let Ok(parsed) = BigInt::parse(raw) else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    if &parsed != expected {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_raw_float(
+    raw: &str,
+    expected: Float,
+    suffix: Option<NumSuffix>,
+) -> Result<(), RenderError> {
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(tail) => (true, tail),
+        None => (false, raw),
+    };
+    let Ok(scanned) = scan_number(rest, 0) else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    if scanned.end != rest.len() {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    let NumberKind::Float { suffix: raw_suffix } = scanned.kind else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    if raw_suffix != suffix {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    let decoded = match raw_suffix {
+        Some(NumSuffix::Float32) => float32_value(rest).map(f64::from),
+        _ => number_value(rest),
+    };
+    let Some(num) = decoded else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    let signed = Float::new(if negative { -num } else { num });
+    if signed != expected {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_raw_string(raw: &str, expected: &str, style: StringStyle) -> Result<(), RenderError> {
+    let outcome = match style {
+        StringStyle::Raw { .. } => scan_raw_string(raw, 0),
+        StringStyle::Standard | StringStyle::Multiline => {
+            scan_string(raw, 0, InterpolationMode::Reject)
+        }
+    };
+    let Ok(StringScanOutcome::Closed {
+        end,
+        style: scanned_style,
+    }) = outcome
+    else {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    };
+    if end != raw.len() || scanned_style != style || decode_string(raw) != expected {
+        return Err(RenderError::InvalidRawLiteral(raw.to_owned()));
+    }
+    Ok(())
+}
+
 pub(crate) fn is_huggable_spanned(value: &SpannedValue) -> bool {
     match &value.kind {
         SpannedValueKind::Record(fields) => !fields.is_empty(),
         SpannedValueKind::List(items) | SpannedValueKind::Tuple(items) => !items.is_empty(),
+        SpannedValueKind::String {
+            style: StringStyle::Multiline,
+            ..
+        } => true,
         _ => false,
     }
 }
@@ -708,13 +1131,20 @@ fn needs_parens_as_arg(value: &Value) -> bool {
 
 pub(crate) fn needs_parens_as_spanned_arg(value: &SpannedValue) -> bool {
     match &value.kind {
-        SpannedValueKind::Int { value, .. } => *value < 0,
-        SpannedValueKind::BigInt(b) => b.is_negative(),
-        SpannedValueKind::Float { value, .. } => value.into_inner().is_sign_negative(),
+        SpannedValueKind::Int { value, raw, .. } => {
+            *value < 0 || raw.as_deref().is_some_and(|r| r.starts_with('-'))
+        }
+        SpannedValueKind::BigInt { value, raw } => {
+            value.is_negative() || raw.as_deref().is_some_and(|r| r.starts_with('-'))
+        }
+        SpannedValueKind::Float { value, raw, .. } => {
+            value.into_inner().is_sign_negative()
+                || raw.as_deref().is_some_and(|r| r.starts_with('-'))
+        }
         SpannedValueKind::Constructor(con) => !con.args.is_empty(),
         SpannedValueKind::Unit
         | SpannedValueKind::Bool(_)
-        | SpannedValueKind::String(_)
+        | SpannedValueKind::String { .. }
         | SpannedValueKind::Tuple(_)
         | SpannedValueKind::List(_)
         | SpannedValueKind::Record(_) => false,
@@ -793,7 +1223,11 @@ fn write_text(
     }
     flush_indent(out, indent_pending)?;
     out.write_str(s)?;
-    *col += s.chars().count();
+    if let Some((_, tail)) = s.rsplit_once('\n') {
+        *col = tail.chars().count();
+    } else {
+        *col += s.chars().count();
+    }
     Ok(())
 }
 
@@ -897,6 +1331,24 @@ fn available_width(line_width: usize, ribbon_fraction: f64, col: usize, indent: 
     isize::try_from(remaining).unwrap_or(isize::MAX)
 }
 
+fn fit_text(s: &str, mode: FitMode, remaining: &mut isize, col: &mut usize) -> Option<Fit> {
+    if let Some((head, _)) = s.split_once('\n') {
+        let len = head.chars().count();
+        *remaining -= isize::try_from(len).unwrap_or(isize::MAX);
+        if *remaining < 0 {
+            return Some(Fit::No);
+        }
+        return Some(match mode {
+            FitMode::Flat | FitMode::ForcedFlat => Fit::No,
+            FitMode::Break | FitMode::NextBreakFits => Fit::UpToBreak,
+        });
+    }
+    let len = s.chars().count();
+    *remaining -= isize::try_from(len).unwrap_or(isize::MAX);
+    *col += len;
+    (*remaining < 0).then_some(Fit::No)
+}
+
 fn fits(
     mut remaining: isize,
     mut col: usize,
@@ -925,12 +1377,8 @@ fn fits(
         match node {
             Doc::Empty => {}
             Doc::Text(s) => {
-                let len = s.chars().count();
-                let len_signed = isize::try_from(len).unwrap_or(isize::MAX);
-                remaining -= len_signed;
-                col += len;
-                if remaining < 0 {
-                    return Fit::No;
+                if let Some(fit) = fit_text(s, mode, &mut remaining, &mut col) {
+                    return fit;
                 }
             }
             Doc::HardLine => match mode {

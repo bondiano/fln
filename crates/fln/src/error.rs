@@ -257,6 +257,73 @@ impl DecodeErrors {
     pub fn is_empty(&self) -> bool {
         self.errors.is_empty()
     }
+
+    /// Appends a [`DecodeError`] to this collection.
+    pub fn push(&mut self, error: DecodeError) {
+        self.errors.push(error);
+    }
+
+    /// Prepends a [`PathSegment::Field`] to every contained error.
+    pub fn in_field(mut self, field: impl Into<String>) -> Self {
+        let name = field.into();
+        for err in &mut self.errors {
+            err.path.insert(0, PathSegment::Field(name.clone()));
+        }
+        self
+    }
+
+    /// Prepends a [`PathSegment::Index`] to every contained error.
+    pub fn in_index(mut self, index: usize) -> Self {
+        for err in &mut self.errors {
+            err.path.insert(0, PathSegment::Index(index));
+        }
+        self
+    }
+
+    /// Prepends a [`PathSegment::Arg`] to every contained error.
+    pub fn in_arg(mut self, index: usize) -> Self {
+        for err in &mut self.errors {
+            err.path.insert(0, PathSegment::Arg(index));
+        }
+        self
+    }
+
+    /// Prepends a [`PathSegment::Constructor`] to every contained error.
+    pub fn in_constructor(mut self, name: impl Into<String>) -> Self {
+        let label = name.into();
+        for err in &mut self.errors {
+            err.path.insert(0, PathSegment::Constructor(label.clone()));
+        }
+        self
+    }
+
+    /// Sets `span` on every contained error that does not already carry one.
+    pub fn with_span_if_missing(mut self, span: Span) -> Self {
+        for err in &mut self.errors {
+            if err.span.is_none() {
+                err.span = Some(span);
+            }
+        }
+        self
+    }
+}
+
+impl From<DecodeError> for DecodeErrors {
+    fn from(err: DecodeError) -> Self {
+        Self::new(vec![err])
+    }
+}
+
+impl Extend<DecodeError> for DecodeErrors {
+    fn extend<T: IntoIterator<Item = DecodeError>>(&mut self, iter: T) {
+        self.errors.extend(iter);
+    }
+}
+
+impl FromIterator<DecodeError> for DecodeErrors {
+    fn from_iter<T: IntoIterator<Item = DecodeError>>(iter: T) -> Self {
+        Self::new(iter.into_iter().collect())
+    }
 }
 
 impl IntoIterator for DecodeErrors {
@@ -331,5 +398,52 @@ impl From<ParseError> for Error {
 impl From<DecodeError> for Error {
     fn from(err: DecodeError) -> Self {
         Self::Decode(err)
+    }
+}
+
+/// Top-level multi-error type returned by [`decode_text_all`](crate::decode_text_all)
+/// and [`decode_spanned_all`](crate::decode_spanned_all).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum Errors {
+    /// Syntax or resource-limit error while parsing FLN text into an AST.
+    Parse(ParseError),
+    /// One or more type or schema errors collected while decoding an AST.
+    Decode(DecodeErrors),
+}
+
+impl fmt::Display for Errors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(err) => write!(f, "{err}"),
+            Self::Decode(errs) => write!(f, "{errs}"),
+        }
+    }
+}
+
+impl StdError for Errors {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Parse(err) => Some(err),
+            Self::Decode(errs) => Some(errs),
+        }
+    }
+}
+
+impl From<ParseError> for Errors {
+    fn from(err: ParseError) -> Self {
+        Self::Parse(err)
+    }
+}
+
+impl From<DecodeError> for Errors {
+    fn from(err: DecodeError) -> Self {
+        Self::Decode(DecodeErrors::from(err))
+    }
+}
+
+impl From<DecodeErrors> for Errors {
+    fn from(errs: DecodeErrors) -> Self {
+        Self::Decode(errs)
     }
 }

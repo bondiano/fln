@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList};
 use std::convert::Infallible;
 
 use fln::{
-    BigInt, DecodeResult, Error, FromFln, ToFln, Value, alt, arg_get, decode_text, encode_pretty,
-    encode_text, field_get, field_get_opt, from_fln, list_get, mk_record, parse_text, tuple_get,
-    with_bool, with_constructor, with_float, with_int, with_list, with_qualified_constructor,
-    with_record, with_string, with_tuple,
+    BigInt, DecodeResult, Error, Errors, FromFln, LayoutOptions, PathSegment, RecordDecoder,
+    RenderError, RenderMode, ToFln, Value, alt, arg_get, decode_text, decode_text_all,
+    encode_pretty, encode_text, field_get, field_get_opt, from_fln, from_fln_all, list_get,
+    mk_record, parse_text, try_encode_pretty, try_encode_text, tuple_get, with_bool,
+    with_constructor, with_float, with_int, with_list, with_qualified_constructor, with_record,
+    with_string, with_tuple,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -232,4 +234,119 @@ fn chrono_codec_round_trip() {
         decode_text::<DateTime<Utc>>("c2", r#""1985-04-12T23:20:50.52UTC""#),
         Ok(dt),
     );
+}
+
+#[test]
+fn try_encode_u128_pointer_ints_and_wide_tuples() {
+    assert_eq!(
+        try_encode_text(&f64::NAN, RenderMode::Fln),
+        Err(RenderError::NonFiniteFloat),
+    );
+    assert_eq!(
+        try_encode_pretty(&i128::MAX, LayoutOptions::flick(), RenderMode::StrictFlick),
+        Err(RenderError::IntOutOfFlickRange(i128::MAX)),
+    );
+    assert_eq!(
+        try_encode_pretty(
+            &(1_u32, true),
+            LayoutOptions::flick(),
+            RenderMode::StrictFlick
+        ),
+        Ok("(1, true)".to_owned()),
+    );
+
+    // u128 encodes as Int within i128::MAX and BigInt above i128::MAX.
+    let small_u128 = 42_u128;
+    assert_eq!(encode_text(&small_u128), "42");
+    assert_eq!(decode_text::<u128>("u128_s", "42"), Ok(42));
+    assert_eq!(decode_text::<u128>("u128_big", "42n"), Ok(42));
+    let huge_u128 = u128::MAX;
+    let huge_text = encode_text(&huge_u128);
+    assert!(huge_text.ends_with('n'));
+    assert_eq!(decode_text::<u128>("u128_max", &huge_text), Ok(huge_u128));
+    assert!(decode_text::<u128>("u128_neg", "-1").is_err());
+
+    // isize / usize
+    let ptr_pair = (-12_isize, 99_usize);
+    assert_eq!(
+        decode_text::<(isize, usize)>("ptr", &encode_text(&ptr_pair)),
+        Ok(ptr_pair),
+    );
+
+    // Tuples up to arity 12.
+    let t5 = (1_i32, 2_i32, 3_i32, 4_i32, 5_i32);
+    assert_eq!(decode_text("t5", &encode_text(&t5)), Ok(t5));
+    let t12 = (
+        1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8, 9_u8, 10_u8, 11_u8, 12_u8,
+    );
+    assert_eq!(decode_text("t12", &encode_text(&t12)), Ok(t12));
+}
+
+#[test]
+fn unspanned_error_paths_and_multi_error_collection() {
+    let vec_err = decode_text::<Vec<u8>>("v", "[1, 999, 2]").expect_err("overflow");
+    let Error::Decode(d) = vec_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(d.path(), &[PathSegment::Index(1)]);
+
+    let tup_err = decode_text::<(bool, u8, String)>("t", "(true, 300, \"ok\")").expect_err("err");
+    let Error::Decode(d) = tup_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(d.path(), &[PathSegment::Index(1)]);
+
+    let opt_err = decode_text::<Option<u8>>("o", "Some 999").expect_err("err");
+    let Error::Decode(d) = opt_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(d.path(), &[PathSegment::Arg(0)]);
+
+    let map_err =
+        decode_text::<BTreeMap<String, u8>>("m", "{ ok = 1; bad = 500 }").expect_err("err");
+    let Error::Decode(d) = map_err else {
+        panic!("expected decode error");
+    };
+    assert_eq!(d.path(), &[PathSegment::Field("bad".to_owned())]);
+
+    // Multi-error collection across lists, tuples, maps, and RecordDecoder::finish_all.
+    let all_vec = decode_text_all::<Vec<u8>>("v", "[1, 300, 2, 400]").expect_err("2 errs");
+    let Errors::Decode(errs) = all_vec else {
+        panic!("expected decode errors");
+    };
+    assert_eq!(errs.len(), 2);
+    assert_eq!(errs.errors()[0].path(), &[PathSegment::Index(1)]);
+    assert_eq!(errs.errors()[1].path(), &[PathSegment::Index(3)]);
+
+    let all_tup =
+        from_fln_all::<(u8, bool, u8)>(&parse_text("t", "(300, 1, 400)").expect("parses"))
+            .expect_err("3 errs");
+    assert_eq!(all_tup.len(), 3);
+    assert_eq!(all_tup.errors()[0].path(), &[PathSegment::Index(0)]);
+    assert_eq!(all_tup.errors()[1].path(), &[PathSegment::Index(1)]);
+    assert_eq!(all_tup.errors()[2].path(), &[PathSegment::Index(2)]);
+
+    let all_map = decode_text_all::<BTreeMap<String, u8>>("m", "{ a = 300; b = 1; c = 400 }")
+        .expect_err("2 map errs");
+    let Errors::Decode(errs) = all_map else {
+        panic!("expected decode errors");
+    };
+    assert_eq!(errs.len(), 2);
+    assert_eq!(
+        errs.errors()[0].path(),
+        &[PathSegment::Field("a".to_owned())]
+    );
+    assert_eq!(
+        errs.errors()[1].path(),
+        &[PathSegment::Field("c".to_owned())]
+    );
+
+    let rec_ast = parse_text("r", "{ a = 1; x = 2; y = 3 }").expect("parses");
+    let Value::Record(ref rec) = rec_ast else {
+        panic!("expected record");
+    };
+    let mut dec = RecordDecoder::new(rec);
+    let _a: u32 = dec.field("a").expect("a");
+    let unknown = dec.finish_all(Vec::new()).expect_err("2 unknown");
+    assert_eq!(unknown.len(), 2);
 }

@@ -16,6 +16,7 @@ pub mod value;
 pub use serde_impl::{BIGINT_NEWTYPE, SPANNED_END, SPANNED_NAME, SPANNED_START, SPANNED_VALUE};
 
 pub use bigint::{BigInt, BigIntError};
+pub use fln_literals::{NumSuffix, StringStyle};
 pub use float::{Float, NonFiniteFloatError};
 pub use format::{
     Comment, collect_comments, contains_comments, format_text, format_text_with_limits,

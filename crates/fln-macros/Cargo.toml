@@ -1,6 +1,6 @@
 [package]
 name = "fln-macros"
-description = "Compile-time FLN literal proc-macros for fln"
+description = "Compile-time FLN literal and derive proc-macros for fln"
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true

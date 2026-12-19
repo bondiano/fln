@@ -52,10 +52,12 @@ impl<'de> SpannedValueDeserializer<'de> {
                 SerdeError::new(format!("integer {value} out of range for `{type_name}`"))
                     .with_span(self.value.span)
             }),
-            SpannedValueKind::BigInt(big) => big.as_str().parse::<T>().map_err(|_| {
-                SerdeError::new(format!("BigInt {big} out of range for `{type_name}`"))
-                    .with_span(self.value.span)
-            }),
+            SpannedValueKind::BigInt { value: big, .. } => {
+                big.as_str().parse::<T>().map_err(|_| {
+                    SerdeError::new(format!("BigInt {big} out of range for `{type_name}`"))
+                        .with_span(self.value.span)
+                })
+            }
             _ => Err(self.unexpected(type_name)),
         }
     }
@@ -74,9 +76,9 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
             SpannedValueKind::Unit => visitor.visit_unit(),
             SpannedValueKind::Bool(b) => visitor.visit_bool(*b),
             SpannedValueKind::Int { value, .. } => visit_i128(*value, visitor),
-            SpannedValueKind::BigInt(big) => visit_bigint(big, visitor),
+            SpannedValueKind::BigInt { value: big, .. } => visit_bigint(big, visitor),
             SpannedValueKind::Float { value, .. } => visitor.visit_f64(value.into_inner()),
-            SpannedValueKind::String(s) => visitor.visit_borrowed_str(s),
+            SpannedValueKind::String { value: s, .. } => visitor.visit_borrowed_str(s),
             SpannedValueKind::Tuple(items) | SpannedValueKind::List(items) => {
                 visitor.visit_seq(SpannedSeqAccess::new(items))
             }
@@ -166,7 +168,7 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match &self.value.kind {
-            SpannedValueKind::String(s) => {
+            SpannedValueKind::String { value: s, .. } => {
                 let mut chars = s.chars();
                 match (chars.next(), chars.next()) {
                     (Some(ch), None) => with_span(visitor.visit_char(ch), self.value.span),
@@ -182,7 +184,7 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
 
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match &self.value.kind {
-            SpannedValueKind::String(s) => {
+            SpannedValueKind::String { value: s, .. } => {
                 with_span(visitor.visit_borrowed_str(s), self.value.span)
             }
             _ => Err(self.unexpected("string")),
@@ -370,7 +372,7 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
                     && let [pair_node] = pairs
                     && let SpannedValueKind::Tuple(pair) = &pair_node.kind
                     && let [key_node, val_node] = pair.as_slice()
-                    && let SpannedValueKind::String(key) = &key_node.kind
+                    && let SpannedValueKind::String { value: key, .. } = &key_node.kind
                 {
                     return visitor
                         .visit_enum(SpannedRecordEnumAccess {
@@ -382,7 +384,9 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
                 }
                 visitor.visit_enum(SpannedConEnumAccess { con, span })
             }
-            SpannedValueKind::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
+            SpannedValueKind::String { value: s, .. } => {
+                visitor.visit_enum(s.as_str().into_deserializer())
+            }
             SpannedValueKind::Record(fields) if fields.len() == 1 => {
                 let field = &fields[0];
                 visitor.visit_enum(SpannedRecordEnumAccess {
@@ -398,7 +402,7 @@ impl<'de> de::Deserializer<'de> for SpannedValueDeserializer<'de> {
 
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match &self.value.kind {
-            SpannedValueKind::String(s) => {
+            SpannedValueKind::String { value: s, .. } => {
                 with_span(visitor.visit_borrowed_str(s), self.value.span)
             }
             SpannedValueKind::Constructor(con) if con.args.is_empty() => {

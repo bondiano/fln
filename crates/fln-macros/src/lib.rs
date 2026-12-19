@@ -17,8 +17,8 @@ use syn::{DeriveInput, LitStr, Token, Type, parse_macro_input};
 /// Derives `fln::ToFln` for structs and enums.
 #[proc_macro_derive(ToFln, attributes(fln))]
 pub fn derive_to_fln(input: TokenStream) -> TokenStream {
-    let parsed = parse_macro_input!(input as DeriveInput);
-    match derive::expand_to_fln(&parsed) {
+    let mut parsed = parse_macro_input!(input as DeriveInput);
+    match derive::expand_to_fln(&mut parsed) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
@@ -27,8 +27,8 @@ pub fn derive_to_fln(input: TokenStream) -> TokenStream {
 /// Derives `fln::FromFln` for structs and enums.
 #[proc_macro_derive(FromFln, attributes(fln))]
 pub fn derive_from_fln(input: TokenStream) -> TokenStream {
-    let parsed = parse_macro_input!(input as DeriveInput);
-    match derive::expand_from_fln(&parsed, false) {
+    let mut parsed = parse_macro_input!(input as DeriveInput);
+    match derive::expand_from_fln(&mut parsed, false) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }
@@ -37,8 +37,8 @@ pub fn derive_from_fln(input: TokenStream) -> TokenStream {
 /// Derives `fln::FromSpannedFln` for structs and enums (supporting `fln::Spanned<T>` fields).
 #[proc_macro_derive(FromSpannedFln, attributes(fln))]
 pub fn derive_from_spanned_fln(input: TokenStream) -> TokenStream {
-    let parsed = parse_macro_input!(input as DeriveInput);
-    match derive::expand_from_fln(&parsed, true) {
+    let mut parsed = parse_macro_input!(input as DeriveInput);
+    match derive::expand_from_fln(&mut parsed, true) {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
     }

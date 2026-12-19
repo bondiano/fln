@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use fln::{
-    DecodeError, PathSegment, Spanned, SpannedRecordDecoder, decode_spanned, decode_text,
-    encode_text, parse_spanned, parse_text, with_record_exact, with_spanned_record_exact,
+    DecodeError, Errors, PathSegment, Spanned, SpannedRecordDecoder, decode_spanned,
+    decode_spanned_all, decode_text, encode_text, parse_spanned, parse_text, with_record_exact,
+    with_spanned_record_exact,
 };
 
 #[test]
@@ -291,4 +292,239 @@ fn derive_flatten_and_skip_serializing_if_support_structs_maps_and_spans() {
         r#"Serve { bind = Some "0.0.0.0"; port = 3000; workers = 4 }"#,
     );
     assert_eq!(decode_text::<Command>("cmd.fln", &cmd_text), Ok(cmd));
+}
+
+#[test]
+fn spanned_u128_pointer_ints_and_wide_tuples() {
+    let huge = u128::MAX;
+    let encoded = encode_text(&huge);
+    assert_eq!(decode_spanned::<u128>("u128.fln", &encoded), Ok(huge));
+    assert_eq!(decode_spanned::<u128>("u128_i.fln", "99"), Ok(99));
+    assert_eq!(decode_spanned::<isize>("i.fln", "-42"), Ok(-42));
+    assert_eq!(decode_spanned::<usize>("u.fln", "42"), Ok(42));
+
+    let t6 = (1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8);
+    assert_eq!(decode_spanned("t6.fln", &encode_text(&t6)), Ok(t6));
+
+    let err = decode_spanned_all::<(u8, u8, u8, u8, u8)>("t5.fln", "(1, 300, 3, 400, 5)")
+        .expect_err("2 errs");
+    let Errors::Decode(errs) = err else {
+        panic!("expected decode errors");
+    };
+    assert_eq!(errs.len(), 2);
+    assert_eq!(errs.errors()[0].path(), &[PathSegment::Index(1)]);
+    assert_eq!(errs.errors()[1].path(), &[PathSegment::Index(3)]);
+}
+
+#[cfg(feature = "macros")]
+mod hex_u32 {
+    use fln::{DecodeError, DecodeResult, SpannedValue, Value};
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "#[fln(with)] codecs take &T matching ToFln::to_fln(&self)"
+    )]
+    pub fn to_fln(value: &u32) -> Value {
+        Value::String(format!("{value:x}"))
+    }
+
+    pub fn parse_fln(value: &Value) -> DecodeResult<u32> {
+        fln::with_string(value, |s| {
+            u32::from_str_radix(s, 16)
+                .map_err(|_| DecodeError::new(format!("invalid hex u32 `{s}`")))
+        })
+    }
+
+    pub fn parse_spanned_fln(value: &SpannedValue) -> DecodeResult<u32> {
+        fln::from_unspanned(value).and_then(|s: String| {
+            u32::from_str_radix(&s, 16).map_err(|_| {
+                DecodeError::new(format!("invalid hex u32 `{s}`")).with_span(value.span)
+            })
+        })
+    }
+}
+
+#[cfg(feature = "macros")]
+fn default_computed() -> u32 {
+    99
+}
+
+#[cfg(feature = "macros")]
+#[test]
+fn derive_generics_transparent_skip_and_crate_path() {
+    use std::marker::PhantomData;
+
+    use fln as my_fln;
+    use fln::{FromFln, FromSpannedFln, ToFln};
+
+    // Type parameter `M` does NOT implement ToFln/FromFln; skipped fields do not require bounds.
+    struct MarkerOnly;
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    #[fln(crate = "my_fln")]
+    struct Wrapper<T, M> {
+        value: T,
+        #[fln(skip)]
+        _marker: PhantomData<M>,
+    }
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    enum Either<L, R> {
+        #[fln(alias = "First")]
+        Left(L),
+        #[fln(alias = "Second")]
+        Right(R),
+    }
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    #[fln(transparent)]
+    struct Id<T>(u64, #[fln(skip)] PhantomData<T>);
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    #[fln(transparent)]
+    struct HexColor {
+        #[fln(with = "hex_u32")]
+        rgb: u32,
+        #[fln(skip, default = "default_computed")]
+        cached: u32,
+    }
+
+    let wrapped = Wrapper::<u32, MarkerOnly> {
+        value: 7,
+        _marker: PhantomData,
+    };
+    let wrapped_txt = encode_text(&wrapped);
+    assert_eq!(wrapped_txt, "{ value = 7 }");
+    let decoded_w: Wrapper<u32, MarkerOnly> = decode_text("w.fln", &wrapped_txt).expect("w");
+    assert_eq!(decoded_w.value, 7);
+    let spanned_w: Wrapper<u32, MarkerOnly> = decode_spanned("w.fln", &wrapped_txt).expect("sw");
+    assert_eq!(spanned_w.value, 7);
+
+    let left: Either<i32, String> = decode_text("e.fln", "First 42").expect("variant alias");
+    assert_eq!(left, Either::Left(42));
+    assert_eq!(encode_text(&left), "Left 42");
+    let right: Either<i32, String> =
+        decode_spanned("e2.fln", "Second \"hi\"").expect("spanned variant alias");
+    assert_eq!(right, Either::Right("hi".to_owned()));
+
+    let id = Id::<MarkerOnly>(1234, PhantomData);
+    assert_eq!(encode_text(&id), "1234");
+    let id_back: Id<MarkerOnly> = decode_spanned("id.fln", "1234").expect("transparent id");
+    assert_eq!(id_back.0, 1234);
+
+    let color = HexColor {
+        rgb: 0x0000_ff80,
+        cached: 0,
+    };
+    assert_eq!(encode_text(&color), "\"ff80\"");
+    let color_back: HexColor = decode_spanned("c.fln", "\"ff80\"").expect("transparent hex");
+    assert_eq!(color_back.rgb, 0x0000_ff80);
+    assert_eq!(color_back.cached, 99);
+}
+
+#[cfg(feature = "macros")]
+#[test]
+fn derive_with_alias_and_multi_error_decode_errors() {
+    use fln::{FromFln, FromSpannedFln, ToFln, decode_text_all};
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    #[fln(deny_unknown_fields)]
+    struct Endpoint {
+        #[fln(alias = "hostname", alias = "addr")]
+        host: String,
+        port: u16,
+        #[fln(with = "hex_u32", default)]
+        mask: u32,
+        #[fln(skip, default = "default_computed")]
+        internal: u32,
+    }
+
+    #[derive(Debug, PartialEq, Eq, ToFln, FromFln, FromSpannedFln)]
+    #[fln(deny_unknown_fields)]
+    enum Action {
+        Run { cmd: String, retries: u8 },
+        Pair(u8, bool),
+    }
+
+    let via_alias: Endpoint = decode_spanned(
+        "ep.fln",
+        "{ addr = \"127.0.0.1\"; port = 8080; mask = \"ff\" }",
+    )
+    .expect("alias + with");
+    assert_eq!(
+        via_alias,
+        Endpoint {
+            host: "127.0.0.1".to_owned(),
+            port: 8080,
+            mask: 0xff,
+            internal: 99,
+        }
+    );
+    assert_eq!(
+        encode_text(&via_alias),
+        r#"{ host = "127.0.0.1"; mask = "ff"; port = 8080 }"#
+    );
+
+    let dup_src = "{ host = \"a\"; addr = \"b\"; port = 80 }";
+    let dup_err = decode_spanned::<Endpoint>("dup.fln", dup_src).expect_err("dup alias");
+    let fln::Error::Decode(d) = dup_err else {
+        panic!("expected decode error");
+    };
+    assert!(d.message().contains("duplicate field"));
+    assert_eq!(&dup_src[d.span().expect("span").range()], "addr");
+
+    let broken_src = "{\n  port = 99999\n  mask = \"zzzz\"\n  bogus = true\n}";
+    let many_spanned = decode_spanned_all::<Endpoint>("broken.fln", broken_src)
+        .expect_err("should collect 4 errors");
+    let Errors::Decode(errs) = many_spanned else {
+        panic!("expected DecodeErrors");
+    };
+    assert_eq!(errs.len(), 4, "got errors: {errs:?}");
+    assert!(errs.errors()[0].message().contains("host"));
+    assert_eq!(
+        errs.errors()[1].path(),
+        &[PathSegment::Field("port".to_owned())]
+    );
+    assert_eq!(
+        &broken_src[errs.errors()[1].span().expect("port span").range()],
+        "99999"
+    );
+    assert_eq!(
+        errs.errors()[2].path(),
+        &[PathSegment::Field("mask".to_owned())]
+    );
+    assert_eq!(
+        &broken_src[errs.errors()[2].span().expect("mask span").range()],
+        "\"zzzz\""
+    );
+    assert_eq!(
+        errs.errors()[3].path(),
+        &[PathSegment::Field("bogus".to_owned())]
+    );
+    assert_eq!(
+        &broken_src[errs.errors()[3].span().expect("bogus span").range()],
+        "bogus"
+    );
+
+    let many_unspanned =
+        decode_text_all::<Endpoint>("broken.fln", broken_src).expect_err("4 unspanned errs");
+    let Errors::Decode(u_errs) = many_unspanned else {
+        panic!("expected DecodeErrors");
+    };
+    assert_eq!(u_errs.len(), 4);
+
+    let bad_action = decode_spanned_all::<Action>("act.fln", "Run { retries = 999; extra = 1 }")
+        .expect_err("3 variant errors");
+    let Errors::Decode(a_errs) = bad_action else {
+        panic!("expected DecodeErrors");
+    };
+    assert_eq!(a_errs.len(), 3, "got: {a_errs:?}");
+
+    let bad_pair = decode_text_all::<Action>("pair.fln", "Pair 999 \"no\"").expect_err("2 args");
+    let Errors::Decode(p_errs) = bad_pair else {
+        panic!("expected DecodeErrors");
+    };
+    assert_eq!(p_errs.len(), 2);
+    assert_eq!(p_errs.errors()[0].path(), &[PathSegment::Arg(0)]);
+    assert_eq!(p_errs.errors()[1].path(), &[PathSegment::Arg(1)]);
 }

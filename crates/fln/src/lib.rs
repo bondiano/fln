@@ -119,33 +119,89 @@ pub mod qq {
 }
 
 pub use codec::{
-    FromF64, FromFln, RecordDecoder, ToFln, arg_get, decode_text, decode_text_with_limits,
-    encode_pretty, encode_text, field_get, field_get_opt, field_get_with, from_fln, list_get,
-    tuple_get, unexpected, with_any_constructor, with_bigint, with_bool, with_constructor,
-    with_float, with_fractional, with_int, with_integral, with_list, with_qualified_constructor,
-    with_record, with_record_exact, with_string, with_tuple, with_unit,
+    FromF64, FromFln, RecordDecoder, ToFln, arg_get, decode_text, decode_text_all,
+    decode_text_all_with_limits, decode_text_with_limits, encode_pretty, encode_text, field_get,
+    field_get_opt, field_get_with, from_fln, from_fln_all, list_get, try_encode_pretty,
+    try_encode_text, tuple_get, unexpected, with_any_constructor, with_bigint, with_bool,
+    with_constructor, with_float, with_fractional, with_int, with_integral, with_list,
+    with_qualified_constructor, with_record, with_record_exact, with_string, with_tuple, with_unit,
 };
-pub use error::{DecodeError, DecodeErrors, DecodeResult, Error, PathSegment, alt};
+pub use error::{DecodeError, DecodeErrors, DecodeResult, Error, Errors, PathSegment, alt};
 pub use fln_ast::{
     BigInt, BigIntError, Comment, Constructor, DEFAULT_LINE_WIDTH, Doc, FLICK_LINE_WIDTH, FlnList,
-    FlnRecord, FlnTuple, Float, LayoutOptions, NonFiniteFloatError, PageWidth, ParseError,
-    ParseLimits, ParseOutput, Parser, RenderError, RenderMode, Span, Spanned, SpannedConstructor,
-    SpannedField, SpannedValue, SpannedValueKind, Value, collect_comments, contains_comments,
-    format_text, format_text_with_limits, format_text_with_options, mk_list, mk_record, mk_tuple,
-    parse_spanned, parse_spanned_recover, parse_spanned_recover_with_limits,
-    parse_spanned_with_limits, parse_text, parse_text_with_limits, pretty_spanned_text,
-    pretty_spanned_text_with_options, pretty_spanned_value, pretty_text, pretty_text_with_options,
-    pretty_value, pretty_with_header, render_spanned_text, render_text, try_pretty_spanned_text,
-    try_pretty_text, try_render_spanned_text, try_render_text, validate_renderable,
-    validate_spanned_renderable,
+    FlnRecord, FlnTuple, Float, LayoutOptions, NonFiniteFloatError, NumSuffix, PageWidth,
+    ParseError, ParseLimits, ParseOutput, Parser, RenderError, RenderMode, Span, Spanned,
+    SpannedConstructor, SpannedField, SpannedValue, SpannedValueKind, StringStyle, Value,
+    collect_comments, contains_comments, format_text, format_text_with_limits,
+    format_text_with_options, mk_list, mk_record, mk_tuple, parse_spanned, parse_spanned_recover,
+    parse_spanned_recover_with_limits, parse_spanned_with_limits, parse_text,
+    parse_text_with_limits, pretty_spanned_text, pretty_spanned_text_with_options,
+    pretty_spanned_value, pretty_text, pretty_text_with_options, pretty_value, pretty_with_header,
+    render_spanned_text, render_text, try_pretty_spanned_text, try_pretty_text,
+    try_render_spanned_text, try_render_text, validate_renderable, validate_spanned_renderable,
 };
+/// Derives [`ToFln`] for structs and enums.
+///
+/// Invalid `#[fln(...)]` attribute combinations fail compilation:
+///
+/// ```compile_fail
+/// #[derive(fln::ToFln)]
+/// #[fln(module = "App")]
+/// struct MissingConstructor {
+///     x: i32,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(fln::ToFln)]
+/// #[fln(transparent)]
+/// struct TwoFields {
+///     a: i32,
+///     b: i32,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(fln::ToFln)]
+/// #[fln(transparent)]
+/// enum TransparentEnum {
+///     A(i32),
+/// }
+/// ```
 #[cfg(feature = "macros")]
-pub use fln_macros::{FromFln, FromSpannedFln, ToFln};
+pub use fln_macros::ToFln;
+
+/// Derives [`FromFln`] for structs and enums (including [`FromFln::parse_fln_all`]).
+///
+/// ```compile_fail
+/// #[derive(fln::FromFln)]
+/// struct BadSkipRename {
+///     #[fln(skip, rename = "x")]
+///     a: i32,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(fln::FromFln)]
+/// struct DuplicateAlias {
+///     #[fln(alias = "b")]
+///     a: i32,
+///     b: i32,
+/// }
+/// ```
+#[cfg(feature = "macros")]
+pub use fln_macros::FromFln;
+
+/// Derives [`FromSpannedFln`] for structs and enums (including [`FromSpannedFln::parse_spanned_fln_all`]).
+#[cfg(feature = "macros")]
+pub use fln_macros::FromSpannedFln;
 pub use spanned_codec::{
-    FromSpannedFln, SpannedRecordDecoder, decode_spanned, decode_spanned_with_limits,
-    from_spanned_fln, from_unspanned, spanned_arg_get, with_spanned_any_constructor,
-    with_spanned_constructor, with_spanned_list, with_spanned_qualified_constructor,
-    with_spanned_record, with_spanned_record_exact, with_spanned_tuple,
+    FromSpannedFln, SpannedRecordDecoder, decode_spanned, decode_spanned_all,
+    decode_spanned_all_with_limits, decode_spanned_with_limits, from_spanned_fln,
+    from_spanned_fln_all, from_unspanned, from_unspanned_all, spanned_arg_get,
+    with_spanned_any_constructor, with_spanned_constructor, with_spanned_list,
+    with_spanned_qualified_constructor, with_spanned_record, with_spanned_record_exact,
+    with_spanned_tuple,
 };
 
 const _: () = {
@@ -153,6 +209,7 @@ const _: () = {
     assert_send_sync::<DecodeError>();
     assert_send_sync::<DecodeErrors>();
     assert_send_sync::<Error>();
+    assert_send_sync::<Errors>();
     assert_send_sync::<PathSegment>();
     assert_send_sync::<functor::ValueF<()>>();
     #[cfg(feature = "serde")]

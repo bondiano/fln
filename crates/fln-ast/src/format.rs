@@ -9,14 +9,14 @@
 //! hand-rolled string/comment scanner.
 
 use fln_literals::{
-    CommentKind, InterpolationMode, StringScanOutcome, escape_string, raw_string_hashes,
+    CommentKind, InterpolationMode, StringScanOutcome, raw_string_hashes,
     scan_block_comment_recover, scan_line_comment, scan_raw_string_recover, scan_string_recover,
 };
 
 use crate::parser::{ParseError, ParseLimits, parse_spanned_with_comments};
 use crate::printer::{
     Doc, INDENT_WIDTH, LayoutOptions, is_huggable_spanned, needs_parens_as_spanned_arg,
-    pretty_spanned_text_with_options,
+    pretty_spanned_text_with_options, spanned_leaf_doc,
 };
 use crate::span::Span;
 use crate::spanned::{SpannedConstructor, SpannedField, SpannedValue, SpannedValueKind};
@@ -262,9 +262,9 @@ impl<'src> Formatter<'src> {
             SpannedValueKind::Unit => self.format_unit(node.span),
             SpannedValueKind::Bool(_)
             | SpannedValueKind::Int { .. }
-            | SpannedValueKind::BigInt(_)
+            | SpannedValueKind::BigInt { .. }
             | SpannedValueKind::Float { .. }
-            | SpannedValueKind::String(_) => self.format_leaf(node),
+            | SpannedValueKind::String { .. } => self.format_leaf(node),
             SpannedValueKind::List(items) => {
                 self.format_delimited_seq("[", "]", node.span, items, false)
             }
@@ -296,10 +296,10 @@ impl<'src> Formatter<'src> {
         match &node.kind {
             SpannedValueKind::Bool(_)
             | SpannedValueKind::Int { .. }
-            | SpannedValueKind::BigInt(_)
+            | SpannedValueKind::BigInt { .. }
             | SpannedValueKind::Float { .. }
-            | SpannedValueKind::String(_) => {
-                let leaf = leaf_doc(&node.kind);
+            | SpannedValueKind::String { .. } => {
+                let leaf = spanned_leaf_doc(&node.kind);
                 let interior = self.take_before(node.span.end);
                 if interior.is_empty() {
                     return (false, leaf);
@@ -354,7 +354,7 @@ impl<'src> Formatter<'src> {
     }
 
     fn format_leaf(&mut self, node: &SpannedValue) -> Doc {
-        let leaf = leaf_doc(&node.kind);
+        let leaf = spanned_leaf_doc(&node.kind);
         let interior = self.take_before(node.span.end);
         if interior.is_empty() {
             return leaf;
@@ -767,9 +767,9 @@ impl<'src> Formatter<'src> {
             SpannedValueKind::Unit | SpannedValueKind::Tuple(_) => false,
             SpannedValueKind::Bool(_)
             | SpannedValueKind::Int { .. }
-            | SpannedValueKind::BigInt(_)
+            | SpannedValueKind::BigInt { .. }
             | SpannedValueKind::Float { .. }
-            | SpannedValueKind::String(_) => {
+            | SpannedValueKind::String { .. } => {
                 let interior = self.slice_in(value.span.start, value.span.end);
                 let (before, after) = split_leaf_comments(self.source, value.span, interior);
                 let keeps_parens = after.iter().any(|c| c.kind != CommentKind::Block);
@@ -1088,28 +1088,6 @@ impl<'src> Formatter<'src> {
     }
 }
 
-fn leaf_doc(kind: &SpannedValueKind) -> Doc {
-    match kind {
-        SpannedValueKind::Unit => Doc::text("()"),
-        SpannedValueKind::Bool(true) => Doc::text("true"),
-        SpannedValueKind::Bool(false) => Doc::text("false"),
-        SpannedValueKind::Int { value, suffix } => match suffix {
-            Some(suf) => Doc::text(format!("{value}{}", suf.as_str())),
-            None => Doc::text(value.to_string()),
-        },
-        SpannedValueKind::BigInt(big) => Doc::text(format!("{big}n")),
-        SpannedValueKind::Float { value, suffix } => match suffix {
-            Some(suf) => Doc::text(format!("{value}{}", suf.as_str())),
-            None => Doc::text(value.to_string()),
-        },
-        SpannedValueKind::String(text) => Doc::text(format!("\"{}\"", escape_string(text))),
-        SpannedValueKind::Tuple(_)
-        | SpannedValueKind::List(_)
-        | SpannedValueKind::Record(_)
-        | SpannedValueKind::Constructor(_) => Doc::Empty,
-    }
-}
-
 fn split_leaf_comments(
     source: &str,
     span: Span,
@@ -1153,7 +1131,7 @@ fn first_non_paren_token_byte(source: &str, span: Span, comments: &[Comment]) ->
 fn comment_doc(source: &str, comment: Comment) -> Doc {
     let raw = comment.text(source);
     match comment.kind {
-        CommentKind::Line | CommentKind::Doc => Doc::text(raw.trim_end_matches(' ')),
+        CommentKind::Line | CommentKind::Doc => Doc::text(raw.trim_end_matches([' ', '\r'])),
         CommentKind::Block => {
             if !raw.as_bytes().contains(&b'\n') {
                 return Doc::text(raw);
@@ -1176,11 +1154,14 @@ fn comment_doc(source: &str, comment: Comment) -> Doc {
             let strip = base_indent.min(min_cont_indent);
 
             let mut parts = Vec::with_capacity(rest.len() * 2 + 1);
-            parts.push(Doc::text(first.trim_end_matches(' ')));
+            parts.push(Doc::text(first.trim_end_matches([' ', '\r'])));
             for line in rest {
                 parts.push(Doc::HardLine);
                 if !line.bytes().all(|b| b == b' ') {
-                    let trimmed = line.get(strip..).unwrap_or(line).trim_end_matches(' ');
+                    let trimmed = line
+                        .get(strip..)
+                        .unwrap_or(line)
+                        .trim_end_matches([' ', '\r']);
                     parts.push(Doc::text(trimmed));
                 }
             }

@@ -12,10 +12,11 @@ use std::fmt;
 use std::mem;
 
 use fln_literals::{
-    CommentKind, InterpolationMode, Keyword, NumSuffix, NumberKind, StringScanOutcome,
-    bigint_digits, bigint_to_decimal, decode_string, float32_value, is_numbered_placeholder,
-    number_value, raw_string_hashes, scan_block_comment_recover, scan_line_comment,
-    scan_number_recover, scan_raw_string_recover, scan_string_recover, unsigned_integer_value,
+    CommentKind, InterpolationMode, Keyword, NumSuffix, NumberKind, Radix, StringScanOutcome,
+    StringStyle, bigint_digits, bigint_to_decimal, decode_string, float32_value,
+    is_numbered_placeholder, number_value, raw_string_hashes, scan_block_comment_recover,
+    scan_line_comment, scan_number_recover, scan_raw_string_recover, scan_string_recover,
+    unsigned_integer_value,
 };
 
 use crate::bigint::BigInt;
@@ -278,7 +279,7 @@ enum TokKind {
     Keyword,
     Placeholder,
     Number(NumberKind),
-    String,
+    String(StringStyle),
     Unknown,
     Eof,
 }
@@ -622,11 +623,29 @@ impl<'src> Parser<'src> {
                 self.pos += 1;
                 self.decode_number(tok, kind, false, tok.span())
             }
-            TokKind::String => {
+            TokKind::String(style) => {
                 self.bump_node(tok.span())?;
                 self.pos += 1;
+                let raw_tok = self.tok_text(tok);
+                let raw = match style {
+                    StringStyle::Standard => None,
+                    StringStyle::Raw { .. } => {
+                        let normalized =
+                            if raw_tok.as_bytes().contains(&b'\r') && !raw_tok.contains("\r\r\n") {
+                                raw_tok.replace("\r\n", "\n")
+                            } else {
+                                raw_tok.to_owned()
+                            };
+                        Some(normalized)
+                    }
+                    StringStyle::Multiline => Some(raw_tok.to_owned()),
+                };
                 Ok(SpannedValue::new(
-                    SpannedValueKind::String(decode_string(self.tok_text(tok))),
+                    SpannedValueKind::String {
+                        value: decode_string(raw_tok),
+                        style,
+                        raw,
+                    },
                     tok.span(),
                 ))
             }
@@ -1120,15 +1139,24 @@ impl<'src> Parser<'src> {
     ) -> Result<SpannedValue, ParseError> {
         let text = self.tok_text(tok);
         let value_kind = match kind {
-            NumberKind::Integer { suffix, .. } => {
+            NumberKind::Integer { radix, suffix } => {
                 let value = self.decode_integer(text, suffix, negative, span)?;
-                SpannedValueKind::Int { value, suffix }
+                let raw = if radix != Radix::Decimal
+                    || text.as_bytes().contains(&b'_')
+                    || (negative && value == 0)
+                {
+                    Some(format_signed_raw(text, negative))
+                } else {
+                    None
+                };
+                SpannedValueKind::Int { value, suffix, raw }
             }
             NumberKind::Float { suffix } => {
                 let value = self.decode_float(text, suffix, negative, span)?;
-                SpannedValueKind::Float { value, suffix }
+                let raw = non_canonical_float_raw(text, negative, value, suffix);
+                SpannedValueKind::Float { value, suffix, raw }
             }
-            NumberKind::BigInt { .. } => {
+            NumberKind::BigInt { radix } => {
                 let cleaned = bigint_digits(text);
                 let Some(decimal) = bigint_to_decimal(&cleaned) else {
                     return Err(self.error_at_span(
@@ -1137,7 +1165,16 @@ impl<'src> Parser<'src> {
                         vec!["BigInt literal".to_owned()],
                     ));
                 };
-                SpannedValueKind::BigInt(BigInt::from_sign_and_decimal(negative, decimal))
+                let value = BigInt::from_sign_and_decimal(negative, decimal);
+                let raw = if radix != Radix::Decimal
+                    || text.as_bytes().contains(&b'_')
+                    || (negative && value.is_zero())
+                {
+                    Some(format_signed_raw(text, negative))
+                } else {
+                    None
+                };
+                SpannedValueKind::BigInt { value, raw }
             }
         };
         Ok(SpannedValue::new(value_kind, span))
@@ -1187,7 +1224,7 @@ impl<'src> Parser<'src> {
         };
 
         if let Some(suf) = suffix
-            && !fits_suffix(signed, suf)
+            && !fits_int_suffix(signed, suf)
         {
             return Err(self.error_at_span(
                 span,
@@ -1220,6 +1257,13 @@ impl<'src> Parser<'src> {
                 vec!["floating-point number".to_owned()],
             ));
         };
+        if !num.is_finite() {
+            return Err(self.error_at_span(
+                span,
+                format!("floating-point literal out of finite range: {text}"),
+                vec!["finite floating-point number".to_owned()],
+            ));
+        }
         let value = if negative { -num } else { num };
         Ok(Float::new(value))
     }
@@ -1359,7 +1403,7 @@ impl<'src> Parser<'src> {
                 | TokKind::True
                 | TokKind::False
                 | TokKind::Number(_)
-                | TokKind::String
+                | TokKind::String(_)
                 | TokKind::Con
         )
     }
@@ -1423,7 +1467,7 @@ impl<'src> Parser<'src> {
     }
 }
 
-fn fits_suffix(value: i128, suffix: NumSuffix) -> bool {
+pub(crate) fn fits_int_suffix(value: i128, suffix: NumSuffix) -> bool {
     match suffix {
         NumSuffix::Int8 => i8::try_from(value).is_ok(),
         NumSuffix::Int16 => i16::try_from(value).is_ok(),
@@ -1433,7 +1477,47 @@ fn fits_suffix(value: i128, suffix: NumSuffix) -> bool {
         NumSuffix::UInt16 => u16::try_from(value).is_ok(),
         NumSuffix::UInt32 => u32::try_from(value).is_ok(),
         NumSuffix::UInt64 => u64::try_from(value).is_ok(),
-        NumSuffix::Float32 => true,
+        NumSuffix::Float32 => false,
+    }
+}
+
+fn format_signed_raw(text: &str, negative: bool) -> String {
+    if negative {
+        let mut out = String::with_capacity(1 + text.len());
+        out.push('-');
+        out.push_str(text);
+        out
+    } else {
+        text.to_owned()
+    }
+}
+
+fn non_canonical_float_raw(
+    text: &str,
+    negative: bool,
+    value: Float,
+    suffix: Option<NumSuffix>,
+) -> Option<String> {
+    let suffix_len = suffix.map_or(0, |s| s.as_str().len());
+    let body = &text[..text.len().saturating_sub(suffix_len)];
+    let likely_canonical = suffix.is_none()
+        && body.len() <= 12
+        && !body.starts_with("0.000")
+        && !body
+            .as_bytes()
+            .iter()
+            .any(|&b| matches!(b, b'_' | b'e' | b'E'))
+        && (!body.ends_with('0') || body.ends_with(".0"));
+    if likely_canonical {
+        return None;
+    }
+    let canonical = value.to_string();
+    let canonical_body = canonical.strip_prefix('-').unwrap_or(&canonical);
+    let canonical_neg = canonical.starts_with('-');
+    if canonical_neg == negative && canonical_body == body {
+        None
+    } else {
+        Some(format_signed_raw(text, negative))
     }
 }
 
@@ -1615,8 +1699,9 @@ fn scan_token_recover(
                 ));
             });
             match outcome {
-                StringScanOutcome::Closed { end, .. } | StringScanOutcome::Hole { end } => {
-                    (end, TokKind::String, false)
+                StringScanOutcome::Closed { end, style } => (end, TokKind::String(style), false),
+                StringScanOutcome::Hole { end } => {
+                    (end, TokKind::String(StringStyle::Standard), false)
                 }
             }
         }
@@ -1631,8 +1716,9 @@ fn scan_token_recover(
                 ));
             });
             match outcome {
-                StringScanOutcome::Closed { end, .. } | StringScanOutcome::Hole { end } => {
-                    (end, TokKind::String, false)
+                StringScanOutcome::Closed { end, style } => (end, TokKind::String(style), false),
+                StringScanOutcome::Hole { end } => {
+                    (end, TokKind::String(StringStyle::Standard), false)
                 }
             }
         }

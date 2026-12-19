@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use fln::literals::{CommentKind, NumSuffix, is_valid_con, is_valid_record_field};
 use fln::{
@@ -8,8 +9,9 @@ use fln::{
     format_text, format_text_with_limits, format_text_with_options, mk_list, mk_record, mk_tuple,
     parse_spanned, parse_spanned_recover, parse_spanned_recover_with_limits,
     parse_spanned_with_limits, parse_text, parse_text_with_limits, pretty_spanned_text,
-    pretty_text, pretty_text_with_options, pretty_with_header, render_spanned_text, render_text,
-    try_pretty_spanned_text, try_pretty_text, try_render_spanned_text, try_render_text,
+    pretty_spanned_text_with_options, pretty_text, pretty_text_with_options, pretty_with_header,
+    render_spanned_text, render_text, try_pretty_spanned_text, try_pretty_text,
+    try_render_spanned_text, try_render_text,
 };
 use proptest::prelude::*;
 
@@ -460,30 +462,97 @@ fn strict_rendering_validates_record_fields_and_constructors() {
             Err(RenderError::InvalidConstructorName(bad_con.to_owned())),
         );
     }
+}
 
-    // Spanned fallible rendering also rejects duplicate fields and strict int bounds.
+#[test]
+fn fallible_rendering_rejects_empty_tuples_bad_suffixes_raw_literals_and_duplicates() {
+    // Spanned fallible rendering also rejects duplicate fields, empty tuples, invalid suffixes, and raw literals.
+    assert_eq!(
+        try_render_text(&Value::Tuple(Vec::new()), RenderMode::Fln),
+        Err(RenderError::EmptyTuple),
+    );
+    let empty_spanned_tuple =
+        SpannedValue::new(SpannedValueKind::Tuple(Vec::new()), Span::new(0, 2));
+    assert_eq!(
+        try_render_spanned_text(&empty_spanned_tuple, RenderMode::Fln),
+        Err(RenderError::EmptyTuple),
+    );
+
+    let bad_int_range = SpannedValue::new(
+        SpannedValueKind::int_with_suffix(500, NumSuffix::Int8),
+        Span::new(0, 5),
+    );
+    assert_eq!(
+        try_render_spanned_text(&bad_int_range, RenderMode::Fln),
+        Err(RenderError::InvalidNumberSuffix {
+            value: "500".to_owned(),
+            suffix: NumSuffix::Int8,
+        }),
+    );
+
+    let bad_unsigned_neg = SpannedValue::new(
+        SpannedValueKind::int_with_suffix(-1, NumSuffix::UInt8),
+        Span::new(0, 4),
+    );
+    assert_eq!(
+        try_render_spanned_text(&bad_unsigned_neg, RenderMode::Fln),
+        Err(RenderError::InvalidNumberSuffix {
+            value: "-1".to_owned(),
+            suffix: NumSuffix::UInt8,
+        }),
+    );
+
+    let float_suffix_on_int = SpannedValue::new(
+        SpannedValueKind::int_with_suffix(42, NumSuffix::Float32),
+        Span::new(0, 5),
+    );
+    assert_eq!(
+        try_render_spanned_text(&float_suffix_on_int, RenderMode::Fln),
+        Err(RenderError::InvalidNumberSuffix {
+            value: "42".to_owned(),
+            suffix: NumSuffix::Float32,
+        }),
+    );
+
+    let int_suffix_on_float = SpannedValue::new(
+        SpannedValueKind::Float {
+            value: Float::new(1.5),
+            suffix: Some(NumSuffix::Int32),
+            raw: None,
+        },
+        Span::new(0, 6),
+    );
+    assert_eq!(
+        try_render_spanned_text(&int_suffix_on_float, RenderMode::Fln),
+        Err(RenderError::InvalidNumberSuffix {
+            value: "1.5".to_owned(),
+            suffix: NumSuffix::Int32,
+        }),
+    );
+
+    let bad_raw_int = SpannedValue::new(
+        SpannedValueKind::Int {
+            value: 42,
+            suffix: None,
+            raw: Some("0x10".to_owned()),
+        },
+        Span::new(0, 4),
+    );
+    assert_eq!(
+        try_render_spanned_text(&bad_raw_int, RenderMode::Fln),
+        Err(RenderError::InvalidRawLiteral("0x10".to_owned())),
+    );
+
     let dup_spanned = SpannedValue::new(
         SpannedValueKind::Record(vec![
             SpannedField {
                 name: Spanned::new("a".to_owned(), Span::new(2, 3)),
-                value: SpannedValue::new(
-                    SpannedValueKind::Int {
-                        value: 1,
-                        suffix: None,
-                    },
-                    Span::new(6, 7),
-                ),
+                value: SpannedValue::new(SpannedValueKind::int(1), Span::new(6, 7)),
                 span: Span::new(2, 7),
             },
             SpannedField {
                 name: Spanned::new("a".to_owned(), Span::new(9, 10)),
-                value: SpannedValue::new(
-                    SpannedValueKind::Int {
-                        value: 2,
-                        suffix: None,
-                    },
-                    Span::new(13, 14),
-                ),
+                value: SpannedValue::new(SpannedValueKind::int(2), Span::new(13, 14)),
                 span: Span::new(9, 14),
             },
         ]),
@@ -577,6 +646,7 @@ fn spanned_ast_preserves_spans_suffixes_and_field_order() {
         SpannedValueKind::Int {
             value: 42,
             suffix: Some(NumSuffix::Int8),
+            raw: None,
         }
     );
     assert_eq!(fields[1].name.get_ref(), "a");
@@ -585,7 +655,120 @@ fn spanned_ast_preserves_spans_suffixes_and_field_order() {
         SpannedValueKind::Float {
             value: Float::new(1.5),
             suffix: Some(NumSuffix::Float32),
+            raw: None,
         }
+    );
+
+    // `FromStr` works for both `Value` and `SpannedValue`.
+    let parsed_val: Value = "{ x = 0xFF; y = r#\"ok\"# }"
+        .parse()
+        .expect("Value FromStr");
+    let parsed_sp: SpannedValue = "{ x = 0xFF; y = r#\"ok\"# }"
+        .parse()
+        .expect("SpannedValue FromStr");
+    assert_eq!(parsed_sp.to_value(), parsed_val);
+    assert_eq!(
+        render_spanned_text(&parsed_sp),
+        "{ x = 0xFF; y = r#\"ok\"# }"
+    );
+}
+
+#[test]
+fn spanned_rendering_and_format_text_preserve_literal_styles() {
+    let rich = "\
+App.Spec {
+  hex = 0xFF_00
+  neg_hex = -0x10
+  oct = 0o755
+  bin = 0b1010_0101u16
+  grouped = 1_000_000i64
+  neg_zero_arg = Some (-0)
+  neg_zero_big = Some (-0n)
+  big = 10_000_000_000_000_000_000_000n
+  hex_big = 0xDEAD_BEEFn
+  sci = 1.5e-3
+  f32_lit = 0.1f32
+  raw_one = r#\"^[a-z]+$\"#
+  raw_multi = r#\"line1
+line2
+  indented\"#
+  multi = \"\"\"
+    Hello from FLN
+      strict Flick data subset
+
+    tail
+    \"\"\"
+  hugged = Some \"\"\"
+    body line
+    \"\"\"
+}";
+    let orig_ast = parse_text("rich.fln", rich).expect("rich parses");
+    let spanned = parse_spanned("rich.fln", rich).expect("rich spanned parses");
+
+    // Both `pretty_spanned_text` and `format_text` preserve all literal forms.
+    let pretty = pretty_spanned_text_with_options(&spanned, LayoutOptions::flick());
+    assert_eq!(pretty, rich);
+    assert_eq!(
+        format_text_with_options("rich.fln", rich, LayoutOptions::flick()),
+        Ok(rich.to_owned()),
+    );
+    assert_eq!(parse_text("reparse_rich", &pretty), Ok(orig_ast.clone()));
+
+    // `try_render_spanned_text` also succeeds and round-trips to identical AST.
+    let single = try_render_spanned_text(&spanned, RenderMode::StrictFlick).expect("valid strict");
+    assert_eq!(parse_text("reparse_single", &single), Ok(orig_ast));
+
+    // Overflowing float literals are rejected during parsing rather than producing `inf`.
+    assert!(parse_text("inf_f64", "1e9999").is_err());
+    assert!(parse_text("inf_f32", "1e50f32").is_err());
+    assert!(parse_text("neg_inf", "-1e9999").is_err());
+
+    // Regression: `\r\r\n` inside comments, multiline strings, and raw strings stays AST-preserving and idempotent.
+    let cr_cases = [
+        "// comment with trailing cr\r\r\nApp.Ok 1",
+        "L \"\"\"\n  a\r\r\n  b\n  \"\"\"",
+        "L r#\"a\r\r\nb\"#",
+    ];
+    for src in cr_cases {
+        let orig = parse_text("cr", src).expect("cr parses");
+        let first = format_text("cr", src).expect("cr formats");
+        assert_eq!(parse_text("cr_reparse", &first), Ok(orig));
+        assert_eq!(format_text("cr_second", &first), Ok(first));
+    }
+
+    // Hand-constructed raw & multiline strings without `raw` render cleanly and round-trip.
+    let constructed = SpannedValue::new(
+        SpannedValueKind::Record(vec![
+            SpannedField {
+                name: Spanned::new("raw_q".to_owned(), Span::default()),
+                value: SpannedValue::new(
+                    SpannedValueKind::raw_string(r##"has "quotes" and "#""##, 1),
+                    Span::default(),
+                ),
+                span: Span::default(),
+            },
+            SpannedField {
+                name: Spanned::new("ml".to_owned(), Span::default()),
+                value: SpannedValue::new(
+                    SpannedValueKind::multiline_string("line1\n  line2\n   \n\"\"\"end"),
+                    Span::default(),
+                ),
+                span: Span::default(),
+            },
+        ]),
+        Span::default(),
+    );
+    let rendered_constructed = try_pretty_spanned_text(
+        &constructed,
+        LayoutOptions::flick(),
+        RenderMode::StrictFlick,
+    )
+    .expect("constructed renders");
+    assert!(rendered_constructed.contains("r##\""));
+    assert!(rendered_constructed.contains("\"\"\""));
+    assert_eq!(
+        parse_text("constructed", &rendered_constructed),
+        Ok(constructed.to_value()),
     );
 }
 
@@ -831,13 +1014,16 @@ App.Config {
         short_with_footer
     );
 
-    // Real fixture preserves header and nested block comment and is idempotent.
+    // Real fixture preserves header, nested block comment, raw/multiline strings, and underscores.
     let fixture = include_str!("../fixtures/example.fln");
     let formatted_fixture =
         format_text_with_options("example.fln", fixture, LayoutOptions::flick())
             .expect("format example.fln");
     assert!(formatted_fixture.contains("// Sample FLN configuration"));
     assert!(formatted_fixture.contains("/* nested /* block */ comment */"));
+    assert!(formatted_fixture.contains("10_000_000_000_000_000_000_000n"));
+    assert!(formatted_fixture.contains("r#\"^[a-z]+$\"#"));
+    assert!(formatted_fixture.contains("\"\"\"\n    Hello from FLN"));
     assert_eq!(
         parse_text("reparse_fixture", &formatted_fixture),
         parse_text("orig_fixture", fixture),
@@ -995,12 +1181,50 @@ fn write_commented_value(
                 }
             }
         }
+        Value::Int(n) if *n >= 0 && next().is_multiple_of(3) => {
+            let style = next() % 3;
+            match style {
+                0 => {
+                    let _ = write!(out, "0x{n:X}");
+                }
+                1 => {
+                    let _ = write!(out, "0o{n:o}");
+                }
+                _ => {
+                    let _ = write!(out, "0b{n:b}");
+                }
+            }
+        }
+        Value::String(s) if !s.contains('\r') && !s.contains("\"#") && next().is_multiple_of(4) => {
+            let _ = write!(out, "r#\"{s}\"#");
+        }
+        Value::String(s)
+            if !s.contains('\r')
+                && !s.contains("\"\"\"")
+                && !s.contains('\\')
+                && !s.ends_with('"')
+                && !s
+                    .lines()
+                    .any(|l| !l.is_empty() && l.bytes().all(|b| b == b' '))
+                && next().is_multiple_of(4) =>
+        {
+            out.push_str("\"\"\"\n");
+            for line in s.split('\n') {
+                if !line.is_empty() {
+                    out.push_str(&inner_pad);
+                    out.push_str(line);
+                }
+                out.push('\n');
+            }
+            out.push_str(&inner_pad);
+            out.push_str("\"\"\"");
+        }
         _ => out.push_str(&render_text(value)),
     }
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig::with_cases(160))]
 
     #[test]
     fn prop_format_preserves_ast_comments_and_idempotency(val in gen_value(), seed in any::<u64>()) {

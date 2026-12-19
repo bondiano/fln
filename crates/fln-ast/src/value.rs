@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use crate::bigint::BigInt;
 use crate::float::Float;
+use crate::parser::{ParseError, parse_text};
 use crate::printer::render_text;
 
 /// Sequence of elements inside an FLN list `[...]`.
@@ -162,6 +164,14 @@ impl Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&render_text(self))
+    }
+}
+
+impl FromStr for Value {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_text("<str>", s)
     }
 }
 
