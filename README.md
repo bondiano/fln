@@ -9,16 +9,19 @@ and recursion schemes for Rust.
 - **Zero-dependency Flick literal scanner & decoder (`fln-literals`)**: Flick numbers (`_`, `0x`,
   `0o`, `0b`, `i8`..`u64`, `f32`, `BigInt` `n`), strings (`"..."`, `r#"..."#`, dedented
   `"""..."""`, escapes, `\{...}` interpolation stop-points, and byte-offset maps via
-  `decode_string_mapped`), `//` / `///` / nested `/* ... */` comments, error-recovering scanners
-  (`scan_*_recover`), and Flick `Keyword` / module-name validators. Designed to be shared directly
+  `decode_string_mapped`), character literals (`'a'`, `'\n'`, `'\u{...}'`), `//` / `///` / nested
+  `/* ... */` comments, error-recovering scanners (`scan_*_recover`), and Flick `Keyword`,
+  numbered placeholder (`_1`..`_255`), and module-name validators. Designed to be shared directly
   with `flick-syntax`.
-- **Layout-aware AST, spanned parsing, and pretty printer (`fln-ast`)**: strict Flick expression
-  subset covering unit `()`, booleans, signed integers, arbitrary-precision `BigInt`, ordered
-  `Float` (with `Float::try_new`), strings, 1- and N-tuples `(a,)` / `(a, b)`, lists `[a, b]`,
-  layout-aligned or `;`-separated records `{ f = v; ... }`, and qualified ADT constructors
-  `Mod.Con arg1 arg2`, plus source-preserving `SpannedValue` / `parse_spanned_recover`,
-  `RenderMode::StrictFlick` validation, and Wadler-Lindig pretty-printing with `LayoutOptions::flick()`
-  and `pretty_with_header`.
+- **Layout-aware AST, spanned parsing, and comment-preserving formatter (`fln-ast`)**: strict Flick
+  expression subset covering unit `()`, booleans, signed integers, arbitrary-precision `BigInt`,
+  ordered `Float` (with `Float::try_new`), strings, 1- and N-tuples `(a,)` / `(a, b)`, lists
+  `[a, b]`, layout-aligned or `;`-separated records `{ f = v; ... }`, and qualified ADT
+  constructors `Mod.Con arg1 arg2`, plus source-preserving `SpannedValue` /
+  `parse_spanned_recover`, configurable `ParseLimits`, `RenderMode::StrictFlick` validation
+  (including record labels and constructor names), Wadler-Lindig pretty-printing with
+  `LayoutOptions::flick()` and `pretty_with_header`, and comment-preserving `format_text` /
+  `collect_comments` / `contains_comments`.
 - **Typed & spanned codecs (`ToFln` / `FromFln` / `FromSpannedFln`)**: ergonomic `Result`-based
   combinators (`with_constructor`, `with_qualified_constructor`, `with_record`, `RecordDecoder`,
   `SpannedRecordDecoder`, `field_get`, `arg_get`, `alt`, etc.) with native ML `Option`
@@ -39,7 +42,7 @@ Add `fln` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fln = "0.1"
+fln = "0.2"
 ```
 
 ### Cargo Features
@@ -58,7 +61,7 @@ dependencies:
 
 ```toml
 [dependencies]
-fln = { version = "0.1", default-features = false }
+fln = { version = "0.2", default-features = false }
 ```
 
 ## Quick Start

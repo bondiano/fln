@@ -21,9 +21,16 @@ coupling to `fln`'s AST or codecs.
   `StringScanOutcome::Hole`. Exposes `decode_string`, offset-mapped `decode_string_mapped`
   (`DecodedStringMap` / `DecodedUnit`), `unescape_str`, `decode_string_part`, `escape_string`,
   `write_escaped_string`, and `write_escaped_string_with_case` (`EscapeHexCase`).
+- **`chars`**: `char_literal_end`, `scan_char`, `scan_char_recover`, `decode_char`, `escape_char`,
+  `write_escaped_char`, and `write_escaped_char_with_case` handle single-line Flick character
+  literals (`'a'`, `'"'`, `'\''`, `'\n'`, `'\u{...}'`) while distinguishing them from loop labels
+  (`'outer`) and forbidding multi-line `\u{...}` escapes.
 - **`comments`**: `scan_line_comment` (`//` vs `///`), `scan_block_comment`, and
   `scan_block_comment_recover` (nested `/* ... */`).
 - **`keywords`**: typed `Keyword` enum (`Keyword::ALL`, `Keyword::parse`, `is_record_label`,
   `is_parser_record_label`, `is_debug_label`), `RESERVED_KEYWORDS` (sorted Flick keyword table),
-  `is_reserved_keyword`, `is_record_label_keyword` (`orelse`, `catch`, `echo`, `todo`),
-  `is_valid_ident`, `is_valid_con`, `is_valid_module_name`, and `is_valid_record_field`.
+  `is_reserved_keyword`, `is_record_label_keyword` (`orelse`, `catch`, `echo`, `todo`), numbered
+  placeholder helpers (`MAX_PLACEHOLDER_INDEX`, `placeholder_digits`, `placeholder_index`,
+  `is_numbered_placeholder`), and validators `is_valid_ident`, `is_valid_con`,
+  `is_valid_module_name`, and `is_valid_record_field` (rejecting numbered placeholders `_1`,
+  `_01`, `_256`, ...).

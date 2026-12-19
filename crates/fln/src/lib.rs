@@ -5,11 +5,13 @@
 //! # Overview
 //!
 //! - **Literals and lexical helpers** ([`literals`]): zero-dependency Flick
-//!   number, string, comment, and keyword scanners and decoders (`fln-literals`).
+//!   number, string, character, comment, placeholder, and keyword scanners and
+//!   decoders (`fln-literals`).
 //! - **AST, spanned AST, parser, and formatter**: [`Value`], [`SpannedValue`],
 //!   [`Span`], [`Spanned`], [`Constructor`], [`BigInt`], [`Float`],
-//!   [`parse_text`], [`parse_spanned`], [`parse_spanned_recover`], [`Parser`],
-//!   [`render_text`], [`pretty_text`], [`try_render_text`], and [`Doc`].
+//!   [`ParseLimits`], [`parse_text`], [`parse_spanned`],
+//!   [`parse_spanned_recover`], [`Parser`], [`render_text`], [`pretty_text`],
+//!   [`try_render_text`], [`format_text`], [`collect_comments`], and [`Doc`].
 //! - **Typed codecs** ([`codec`], [`spanned_codec`]): [`ToFln`], [`FromFln`],
 //!   [`FromSpannedFln`], [`RecordDecoder`], [`SpannedRecordDecoder`],
 //!   [`encode_text`], [`encode_pretty`], [`decode_text`], [`decode_spanned`],

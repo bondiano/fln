@@ -23,12 +23,17 @@ exported from `fln` (implemented in `fln-ast`).
 Collection helpers `mk_list`, `mk_tuple`, and `mk_record` build the corresponding variants from
 any `IntoIterator`.
 
-### Spanned AST and Error Recovery
+### Spanned AST, Resource Limits, and Error Recovery
 
 For configs, manifests, and tooling that require exact source locations, `parse_spanned` and
 `parse_spanned_recover` produce [`SpannedValue`] trees carrying byte [`Span`]s on every expression,
 record key (`SpannedField`), and constructor path segment (`SpannedConstructor`), while preserving
 explicit numeric suffixes (`i8`..`u64`, `f32`) and source record field order.
+
+All parsing entry points also offer `*_with_limits` variants (`parse_text_with_limits`,
+`parse_spanned_with_limits`, `parse_spanned_recover_with_limits`, and `Parser::with_limits`)
+accepting [`ParseLimits`] (`max_depth`, `max_nodes`, `max_collection_len`, `max_input_size`;
+defaults match Flick's `Fln.default_limits`: `200`, `100_000`, `10_000`, and `16 MiB`).
 
 ## Ordering Semantics
 
@@ -56,8 +61,8 @@ finite floats and Flick-sized integers) is a valid Flick expression:
 - **Qualified constructors**: module segments are written without spaces around `.` and every
   segment must start with an uppercase ASCII letter (`App.Auth.User`).
 - **Record fields**: field names must be valid Flick record labels (lowercase identifiers,
-  uppercase names, or `orelse`/`catch`/`echo`/`todo`); other Flick reserved keywords and duplicate
-  fields are rejected.
+  uppercase names, or `orelse`/`catch`/`echo`/`todo`); other Flick reserved keywords, numbered
+  placeholders (`_1`, `_0`, `_01`, `_256`, ...), and duplicate fields are rejected.
 - **Strings**: `"..."`, `r#"..."#`, and dedented `"""..."""` follow Flick escape rules; `\{...}`
   interpolation is rejected.
 - **Comments**: `//`, `///`, and nested `/* ... */` are skipped anywhere between tokens.
@@ -69,8 +74,15 @@ finite floats and Flick-sized integers) is a valid Flick expression:
   columns (`DEFAULT_LINE_WIDTH`), with `LayoutOptions::flick()` matching Flick's 100-column
   formatter (`FLICK_LINE_WIDTH`), 2-space indentation, `{`-hugging constructor records
   (`App.Config {`), lazy indentation without trailing spaces, and `Doc::write_pretty` streaming.
-- `try_render_text(&value, mode)` / `try_pretty_text(&value, options, mode)`: fallible rendering
-  rejecting non-finite floats (`RenderMode::Fln`) and out-of-range fixed integers
-  (`RenderMode::StrictFlick`).
+- `try_render_text(&value, mode)` / `try_pretty_text(&value, options, mode)` and spanned siblings
+  `try_render_spanned_text` / `try_pretty_spanned_text`: fallible rendering validating finite
+  floats, valid record field names, unique spanned record fields, valid constructor names and
+  module segments (`RenderMode::Fln`), plus Flick fixed-width integer bounds
+  `i64::MIN..=u64::MAX` (`RenderMode::StrictFlick`).
+- `format_text(name, src)`, `format_text_with_options(name, src, options)`, and
+  `format_text_with_limits(name, src, options, limits)`: format FLN source text while preserving
+  all `//`, `///`, and nested `/* ... */` comments, source field order, and numeric suffixes.
+  Comment scanning helpers `collect_comments` and `contains_comments` share `fln-literals` string
+  and comment lexers.
 - `pretty_with_header(&value, header_lines, options)`: prefixes generated documents with `//`
   header comments.
